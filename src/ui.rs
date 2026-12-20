@@ -13,6 +13,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Frame
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
+    time::Instant,
     sync::{Arc, atomic::Ordering::SeqCst, mpsc::{Receiver, Sender, channel}},
 };
 
@@ -57,6 +58,7 @@ pub struct App {
     store: Store, tx: Sender<Msg>, rx: Receiver<Msg>, ctx: egui::Context,
     busy: bool, status: String, bad: bool, tab: Tab, ask: Option<Ask>,
     data: Option<Data>, off: Option<Vec<OffItem>>, picked: HashSet<String>, choices: BTreeMap<String, bool>, issues: Option<(String, Vec<Issue>)>, autostart: bool, show_notes: bool,
+    started: Option<(String, Instant)>, times: BTreeMap<String, f32>, // running job, and how many seconds each kind took last time
     drives: Option<Vec<Drive>>, ssd: Option<Report>, cmp: Option<Compare>, update: Option<Update>, repo_dir: String, repo: Option<Vec<String>>, guard: Option<PathBuf>,
 }
 
@@ -76,7 +78,7 @@ impl App {
         let (tx, rx) = channel();
         let store = Store::user();
         let guard = std::env::var("USERPROFILE").ok().map(|h| PathBuf::from(h).join(".claude\\hooks\\repo-guard.ps1")).filter(|p| p.is_file());
-        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
+        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, started: None, times: backup::read_json(&store.main.join("job-times.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
             data: None, off: None, picked: HashSet::new(), drives: None, ssd: None, cmp: None, update: None, repo_dir: String::new(), repo: None, guard };
         app.spawn(false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
         let (tx, ctx, store) = (app.tx.clone(), app.ctx.clone(), app.store.clone());
@@ -102,6 +104,7 @@ impl App {
     fn job(&mut self, label: &str, changing: bool, f: impl FnOnce(Store, &dyn Fn(&str)) -> Msg + Send + 'static) {
         if self.busy { return }
         self.busy = true;
+        self.started = Some((label.into(), Instant::now()));
         self.say(format!("{label}…"), false);
         self.spawn(changing, f);
     }
@@ -169,6 +172,10 @@ impl App {
             Msg::Installed(Ok(())) => { self.say("Updated. Debloator 2000 is opening again…", false); if let Err(e) = relaunch() { self.say(format!("Updated, but it could not reopen by itself. Start it again. {e}"), true) } else { tray::quit() } }
             Msg::Repo(Ok(v)) => { self.say(if v.is_empty() { "That folder is clean.".to_string() } else { format!("{} things to look at in that folder.", v.len()) }, !v.is_empty()); self.repo = Some(v) }
             Msg::Scan(Err(e)) | Msg::Ssd(Err(e)) | Msg::Compare(Err(e)) | Msg::Installed(Err(e)) | Msg::Repo(Err(e)) => self.say(e, true),
+        }
+        if finished && let Some((job, t)) = self.started.take() && !self.bad { // a failed job says nothing about the normal time
+            self.times.insert(job, t.elapsed().as_secs_f32());
+            let _ = backup::write_json(&self.store.main.join("job-times.json"), &self.times);
         }
         if news && !tray::in_front() { let (s, bad) = (self.status.clone(), self.bad); std::thread::spawn(move || tray::notify("Debloator 2000", &s, bad)); }
     }
@@ -511,6 +518,13 @@ impl eframe::App for App {
                     Frame::new().fill(PANEL).stroke(Stroke::new(1., c.gamma_multiply(0.5))).corner_radius(10).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| { if self.busy { ui.add(egui::Spinner::new().size(16.).color(CYAN)); } ui.add(egui::Label::new(RichText::new(&self.status).color(if self.bad { Color32::from_rgb(0xFF, 0xC4, 0xC4) } else { TEXT })).wrap()) });
+                        if let Some((job, t)) = &self.started {
+                            let (done, left) = progress(t.elapsed().as_secs_f32(), self.times.get(job).copied().unwrap_or_else(|| usual(job)));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::ProgressBar::new(done as f32 / 100.).desired_width(ui.available_width() - 210.).desired_height(8.).fill(CYAN));
+                                ui.label(mono(&format!("{done}% · {left}"), 12., SOFT));
+                            });
+                        }
                     });
                     if self.show_notes { self.notes_panel(ui) }
                     self.tiles(ui);
@@ -526,6 +540,16 @@ impl eframe::App for App {
         self.dialog(&ctx);
     }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { BG.to_normalized_gamma_f32() }
+}
+
+/// seconds a job usually takes, until this PC's own time is known
+fn usual(job: &str) -> f32 {
+    [("Recording", 75.), ("Backing up", 45.), ("Downloading", 25.), ("Measuring", 22.), ("Looking for problems", 18.), ("Restoring", 12.), ("Undoing", 8.)].iter().find(|j| job.starts_with(j.0)).map_or(5., |j| j.1)
+}
+/// An estimate from time, so it stops at 99% until the job really ends.
+fn progress(elapsed: f32, usual: f32) -> (u32, String) {
+    let left = (usual - elapsed).ceil() as u32; // a negative number becomes 0
+    (((elapsed / usual.max(0.5) * 100.) as u32).min(99), match left { 0 => "almost done".into(), s @ 1..=90 => format!("about {s} s left"), s => format!("about {} min left", s.div_ceil(60)) })
 }
 
 fn relaunch() -> Res<()> {
@@ -650,4 +674,18 @@ fn theme(ctx: &egui::Context) {
         s.spacing.button_padding = vec2(16., 8.);
         for (k, f) in &mut s.text_styles { if matches!(k, egui::TextStyle::Body | egui::TextStyle::Button) { f.size = 14.5 } }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn progress_counts_up_and_never_claims_to_be_done() {
+        assert_eq!(progress(0., 60.), (0, "about 60 s left".into()));
+        assert_eq!(progress(45., 60.), (75, "about 15 s left".into()));
+        assert_eq!(progress(0., 150.), (0, "about 3 min left".into()));
+        assert_eq!(progress(500., 60.), (99, "almost done".into()));
+        assert_eq!(progress(1., 0.), (99, "almost done".into()));
+        assert_eq!((usual("Recording every disk write"), usual("Scanning your PC")), (75., 5.));
+    }
 }

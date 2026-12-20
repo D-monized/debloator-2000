@@ -6,6 +6,10 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
+### v2.0.1 (2026-12-20)
+
+- Longer jobs show a progress bar with a percentage and the time left. The estimate learns from your own PC.
+
 ### v2.0.0 (2026-12-20)
 
 - Now a real Windows program: one file, no scripts or browser window. Scans take seconds.
