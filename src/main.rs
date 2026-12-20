@@ -1,1 +1,55 @@
-fn main(){}
+#![windows_subsystem = "windows"]
+//! Debloator 2000: finds and switches off Windows bloat, and shows what writes to your SSD.
+mod backup;
+mod ssd;
+mod sys;
+mod tray;
+mod tweaks;
+mod ui;
+mod update;
+
+use eframe::egui;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--check") { // the updater runs this on a new version before installing it
+        std::process::exit(tweaks::read_info().and_then(|i| tweaks::all(&i)).is_ok_and(|t| !t.is_empty()) as i32 ^ 1)
+    }
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let view_only = has("--no-admin"); // for testing the window: never elevates and never replaces your running copy
+    if !sys::is_admin() && !view_only {
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let r = unsafe { ShellExecuteW(null_mut(), sys::wide("runas").as_ptr(), sys::wide(&exe).as_ptr(), sys::wide(&format!("--caller \"{user}\"")).as_ptr(), null(), SW_SHOWNORMAL) };
+        if r as isize <= 32 { tray::message("Debloator 2000 needs administrator rights to read and change Windows settings. Open it again and choose Yes.") }
+        return;
+    }
+    // a different admin account would change ITS settings and apps, not yours
+    if let Some(c) = args.iter().position(|a| a == "--caller").and_then(|i| args.get(i + 1)).filter(|c| !c.eq_ignore_ascii_case(&user)) {
+        return tray::message(&format!("Admin rights came from '{user}', but you are '{c}'. Start Debloator 2000 from an administrator account so changes apply to you."));
+    }
+    let mut quit = 0;
+    if !view_only {
+        // one copy at a time: a new launch asks the running one to quit. Same names as the PowerShell version, so it replaces that one too.
+        unsafe {
+            let ev = CreateEventW(null(), 0, 0, sys::wide("Local\\PcFixHud.Quit").as_ptr());
+            let m = CreateMutexW(null(), 0, sys::wide("Local\\PcFixHud.Running").as_ptr());
+            let mine = |ms| matches!(WaitForSingleObject(m, ms), WAIT_OBJECT_0 | WAIT_ABANDONED);
+            if !mine(0) {
+                SetEvent(ev);
+                if !mine(15000) { ResetEvent(ev); return tray::message("Debloator 2000 is already open and still working. Wait until it is finished, or right-click its tray icon > Quit Debloator 2000.") }
+            }
+            quit = ev as isize;
+        }
+        if let Ok(e) = std::env::current_exe() { let _ = std::fs::remove_file(e.with_extension("old.exe")); } // left over from the last update
+    }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../pcfix-192.png")).unwrap_or_default();
+    let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Debloator 2000").with_inner_size([1280., 900.]).with_min_inner_size([980., 560.]).with_icon(icon), ..Default::default() };
+    let r = eframe::run_native("Debloator 2000", opt, Box::new(move |cc| {
+        if !view_only { tray::start(cc.egui_ctx.clone(), quit) }
+        Ok(Box::new(ui::App::new(&cc.egui_ctx)))
+    }));
+    if let Err(e) = r { tray::message(&format!("The window could not be opened: {e}")) }
+}

@@ -1,0 +1,151 @@
+//! Tray icon on its own thread: reopen, quit, and the background SSD warning. Works while the window is hidden.
+use crate::sys::{Counters, DISK_WRITES, wide};
+use eframe::egui;
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::{OnceLock, atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+static QUIT_EVENT: AtomicIsize = AtomicIsize::new(0);
+static LEAVING: AtomicBool = AtomicBool::new(false);
+/// true while settings are being changed: quitting then would stop halfway
+pub static CHANGING: AtomicBool = AtomicBool::new(false);
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_LEAVE: u32 = WM_APP + 2;
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+pub fn running() -> bool { WINDOW.load(SeqCst) != 0 }
+/// asks for a clean exit; waits until running changes are done
+pub fn quit() { LEAVING.store(true, SeqCst); let w = WINDOW.load(SeqCst); if w != 0 { unsafe { PostMessageW(w as HWND, WM_LEAVE, 0, 0); } } else { std::process::exit(0) } }
+
+fn show() {
+    if let Some(c) = CTX.get() {
+        c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        c.send_viewport_cmd(egui::ViewportCommand::Focus);
+        c.request_repaint();
+    }
+}
+
+struct Watch { disk: Option<Counters>, hot: u32, ticks: u32, taskbar: u32 }
+thread_local!(static WATCH: RefCell<Watch> = const { RefCell::new(Watch { disk: None, hot: 0, ticks: 0, taskbar: 0 }) });
+
+fn data(h: HWND) -> NOTIFYICONDATAW { let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() }; d.cbSize = size_of::<NOTIFYICONDATAW>() as u32; d.hWnd = h; d.uID = 1; d }
+fn put(to: &mut [u16], s: &str) { let w = wide(s); let n = w.len().min(to.len()); to[..n].copy_from_slice(&w[..n]); to[to.len() - 1] = 0; }
+fn add(h: HWND) {
+    unsafe {
+        let mut d = data(h);
+        d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED) as _; // icon 1 is built into the exe
+        put(&mut d.szTip, "Debloator 2000");
+        Shell_NotifyIconW(NIM_ADD, &d);
+    }
+}
+fn balloon(h: HWND, title: &str, text: &str, warn: bool) {
+    let mut d = data(h);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = if warn { NIIF_WARNING } else { NIIF_NONE };
+    put(&mut d.szInfoTitle, title);
+    put(&mut d.szInfo, text);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d); }
+}
+
+/// 30 minutes in a row above 100 GB a day; true once per episode
+fn heavy(hot: &mut u32, bytes_per_second: f64) -> Option<f64> {
+    let gb = bytes_per_second * 86400. / 1073741824.;
+    if gb < 100. { *hot = 0; return None }
+    *hot += 1;
+    (*hot == 3).then_some(gb)
+}
+
+fn tick(h: HWND) {
+    let ev = QUIT_EVENT.load(SeqCst);
+    if ev != 0 && unsafe { WaitForSingleObject(ev as HANDLE, 0) } == WAIT_OBJECT_0 { LEAVING.store(true, SeqCst) } // a newer copy was opened
+    if LEAVING.load(SeqCst) && !CHANGING.load(SeqCst) { unsafe { Shell_NotifyIconW(NIM_DELETE, &data(h)); } std::process::exit(0) }
+    let gb = WATCH.with_borrow_mut(|w| {
+        w.ticks += 1;
+        if w.ticks < 1200 { return None } // every 10 minutes
+        w.ticks = 0;
+        let v = w.disk.as_ref()?.read().first().copied().flatten()?;
+        heavy(&mut w.hot, v)
+    });
+    if let Some(gb) = gb { balloon(h, "Something keeps writing to your SSD", &format!("About {gb:.0} GB a day for 30 minutes. If you are not downloading or recording, open Debloator 2000 and press Check SSD writes."), true) }
+}
+
+unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => tick(h),
+        WM_LEAVE => {
+            if CHANGING.load(SeqCst) { balloon(h, "Still working", "Debloator 2000 closes by itself when the changes are finished.", false) }
+            tick(h)
+        }
+        WM_TRAY => match l as u32 & 0xffff {
+            WM_LBUTTONUP => show(),
+            WM_RBUTTONUP => unsafe {
+                let m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, 1, wide("Open Debloator 2000").as_ptr());
+                AppendMenuW(m, MF_SEPARATOR, 0, null());
+                AppendMenuW(m, MF_STRING, 2, wide("Quit Debloator 2000").as_ptr());
+                SetMenuDefaultItem(m, 1, 0);
+                let mut p = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut p);
+                SetForegroundWindow(h); // or the menu stays open when you click elsewhere
+                let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, h, null());
+                DestroyMenu(m);
+                match pick { 1 => show(), 2 => quit(), _ => {} }
+            },
+            _ => {}
+        },
+        _ if msg != 0 && WATCH.try_with(|w| w.try_borrow().is_ok_and(|w| w.taskbar == msg)).unwrap_or(false) => add(h), // Explorer restarted
+        _ => return unsafe { DefWindowProcW(h, msg, w, l) },
+    }
+    0
+}
+
+pub fn start(ctx: egui::Context, quit_event: isize) {
+    let _ = CTX.set(ctx);
+    QUIT_EVENT.store(quit_event, SeqCst);
+    std::thread::spawn(|| unsafe {
+        let (class, inst) = (wide("Debloator2000Tray"), GetModuleHandleW(null()));
+        let mut c: WNDCLASSW = std::mem::zeroed();
+        c.lpfnWndProc = Some(handle);
+        c.hInstance = inst;
+        c.lpszClassName = class.as_ptr();
+        RegisterClassW(&c);
+        let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), inst, null());
+        if h.is_null() { return } // no tray: closing the window then really closes the app
+        WATCH.with_borrow_mut(|w| { w.disk = Counters::new(&[DISK_WRITES]).ok(); w.taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
+        ChangeWindowMessageFilterEx(h, WATCH.with_borrow(|w| w.taskbar), MSGFLT_ALLOW, null_mut()); // Explorer is not admin, we are
+        add(h);
+        WINDOW.store(h as isize, SeqCst);
+        balloon(h, "Debloator 2000 is running", "Close the window anytime. It stays in the tray: click the icon to reopen, right-click > Quit to stop.", false);
+        SetTimer(h, 1, 500, None);
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { TranslateMessage(&m); DispatchMessageW(&m); }
+    });
+}
+
+pub fn message(text: &str) { unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Debloator 2000").as_ptr(), MB_OK | MB_ICONINFORMATION); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::unwide;
+    #[test]
+    fn warns_once_after_half_an_hour() {
+        let mut hot = 0;
+        let fast = 200. * 1073741824. / 86400.;
+        let v: Vec<bool> = [fast, fast, 0., fast, fast, fast, fast].iter().map(|b| heavy(&mut hot, *b).is_some()).collect();
+        assert_eq!(v, [false, false, false, false, false, true, false]);
+    }
+    #[test]
+    fn long_text_is_cut_safely() { let mut b = [1u16; 4]; put(&mut b, "abcdef"); assert_eq!(unwide(&b), "abc"); }
+}
