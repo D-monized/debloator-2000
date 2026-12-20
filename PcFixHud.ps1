@@ -118,6 +118,11 @@ while (-not $state.quit -and $http.IsListening) {
         $findings = if ($raw) { @((($raw | ConvertFrom-Json).hookSpecificOutput.additionalContext -split "`n") | ? { $_ -like '- *' } | % { $_.Substring(2) }) } else { @() }
         Send $ctx 200 (ConvertTo-Json -InputObject @{ dir = $dir; findings = @($findings) } -Compress)  # @(): an if-assignment unrolls a 1-item array
       }
+      '/api/checkupdate' { Send $ctx 200 (Run-Json $pcfix @('-Json', '-CheckUpdate')) }
+      '/api/update' {
+        $out = Run-Json $pcfix @('-Json', '-Update'); Send $ctx 200 $out
+        if (($out | ConvertFrom-Json).updated) { Start-Process powershell -WindowStyle Hidden -ArgumentList $relaunch; $state.quit = $true }  # already admin, so no second prompt
+      }
       '/api/quit' { Send $ctx 200 '{"ok":true}'; $state.quit = $true }
       default { Send $ctx 404 (Err 'not found') }
     }
@@ -126,8 +131,9 @@ while (-not $state.quit -and $http.IsListening) {
   }
 }
 }
+$relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"") + $(if ($NoElevate) { '-NoElevate', '-NoBrowser' } else { '-Caller', "`"$env:USERNAME`"" })
 $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
-foreach ($v in 'http', 'hostOk', 'token', 'here', 'pcfix', 'guard', 'state') { $rs.SessionStateProxy.SetVariable($v, (Get-Variable $v -ValueOnly)) }
+foreach ($v in 'http', 'hostOk', 'token', 'here', 'pcfix', 'guard', 'state', 'relaunch') { $rs.SessionStateProxy.SetVariable($v, (Get-Variable $v -ValueOnly)) }
 $ps = [powershell]::Create().AddScript($server.ToString()); $ps.Runspace = $rs; [void]$ps.BeginInvoke()
 
 function Open-Hud {

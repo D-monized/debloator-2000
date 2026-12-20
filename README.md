@@ -8,6 +8,10 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 ### 2026-12-20
 
+- Fixed the error "Cannot read properties of undefined" on PCs without a backup yet.
+- Fixed broken notes and Block buttons in SSD Guard.
+- New **Update now** button: the app checks GitHub when it opens and installs a new version after you confirm.
+- The header shows your real graphics card instead of a virtual display, and NVIDIA changes are hidden on PCs without NVIDIA software.
 - Renamed to Debloator 2000.
 - New **Can apply** tab: everything you can still change, with advice and a button that selects only the safe ones.
 - New **SSD Guard**: shows which files are written to your drives, can block plain log files, and warns you about heavy writing.
@@ -24,6 +28,10 @@ Double-click `Debloator 2000.cmd` and approve the admin prompt. The window opens
 - **Turned off** lists what is off now, with Undo.
 
 Backups are in `Documents\PcFix-Backups` and `Documents\PcFix-SsdGuard`.
+
+## Update
+
+Press **Check for updates** (or **Update now** when it lights up). Every file is checked after downloading, the new version must pass its own test, and the old one is kept in `previous-version`. Copies from before this button existed need one manual download: **Code > Download ZIP**.
 
 ## Files
 

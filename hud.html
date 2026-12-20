@@ -69,6 +69,7 @@ details ul{columns:2 320px;padding-left:18px;margin:4px 0 0}details li{break-ins
       <button class="btn primary" id="bScan" type="button">Scan my PC</button>
       <button class="btn warn" id="bRestore" type="button" disabled>Restore last backup</button>
       <button class="btn" id="bApply" type="button" disabled>Back up + apply</button>
+      <button class="btn" id="bUpdate" type="button">Check for updates</button>
       <button class="btn" id="bQuit" type="button">Quit</button>
     </div>
   </header>
@@ -368,11 +369,33 @@ $('bCompare').onclick = () => run('Measuring your PC for 15 seconds to compare',
   const best = r.rows.filter(x => x.improvedPct > 0).sort((a, b) => b.improvedPct - a.improvedPct)[0];
   say(best ? 'Biggest gain: ' + best.name.toLowerCase() + ' ' + best.improvedPct + '% better.' : 'Compared. No measurable gain yet.', 'ok');
 });
+// live update: looks at GitHub when the app opens, installs only after you confirm
+let update = null;
+async function checkUpdate() {
+  const r = await api('/api/checkupdate'); update = r.available ? r : null;
+  $('bUpdate').textContent = update ? 'Update now' : 'Check for updates'; $('bUpdate').className = 'btn' + (update ? ' primary' : '');
+  return r;
+}
+$('bUpdate').onclick = () => {
+  if (!update) return run('Checking GitHub for a new version', async () => {
+    const r = await checkUpdate();
+    say(update ? 'New version available: ' + r.message + '. Press Update now to install it.' : r.dev ? 'This is the folder the app is built in, so it already has the newest changes.' : 'You have the newest version.', 'ok');
+  });
+  if (!confirm('Install the new version from GitHub?\n\n' + update.message + '\n' + when(update.date) + '\n\nThe app restarts by itself. Your backups and settings stay.')) return;
+  run('Downloading and checking the new version', async () => {
+    const r = await api('/api/update');
+    if (!r.updated) { await checkUpdate(); say('You have the newest version.', 'ok'); return; }
+    document.body.replaceChildren(el('p', { textContent: 'Updated. Debloator 2000 is opening again in a new window; you can close this one.', style: 'padding:40px;font-size:16px' }));
+    setTimeout(() => window.close(), 1500);
+    await new Promise(() => {});  // the page is gone, so nothing is left to re-enable
+  });
+};
 $('bQuit').onclick = async () => { try { await api('/api/quit'); } catch (e) {} document.body.replaceChildren(el('p', { textContent: 'Debloator 2000 stopped. You can close this window.', style: 'padding:40px;font-size:16px' })); window.close(); };
 
 tab = OFF; renderTweaks();
 api('/api/turnedoff').then(r => { offList = r.turnedOff; renderTweaks(); say(offList.length + ' things are turned off (see the Turned off tab). Press Scan my PC to look for more to fix.', 'ok'); })
-  .catch(e => say('Could not load what is turned off: ' + e.message, 'bad'));
+  .catch(e => say('Could not load what is turned off: ' + e.message, 'bad'))
+  .then(checkUpdate).then(() => { if (update && !busy) say('New version available: ' + update.message + '. Press Update now to install it.', 'ok'); }).catch(() => {});  // offline is fine
 </script>
 </body>
 </html>

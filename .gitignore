@@ -1,3 +1,5 @@
 *.lnk
 *.log
+previous-version/
+update-new/
 /target
