@@ -156,8 +156,8 @@ function Test-TextFile([string]$name) { $name -notmatch '\.(ico|png)$' }
 function Get-Update {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   $h = @{ 'User-Agent' = 'Debloator-2000' }
-  try {
-    $c = Invoke-RestMethod "$UpdateApi/commits/main" -Headers $h -TimeoutSec 15
+  try {  # GitHub caches answers for a minute; without a unique address a just-published version could look older than yours
+    $c = Invoke-RestMethod "$UpdateApi/commits/main?fresh=$([guid]::NewGuid().ToString('N'))" -Headers $h -TimeoutSec 15
     $tree = Invoke-RestMethod "$UpdateApi/git/trees/$($c.sha)" -Headers $h -TimeoutSec 15
   } catch { throw "Could not reach GitHub to check for updates. $($_.Exception.Message)" }
   $files = @($tree.tree | ? { $_.type -eq 'blob' -and $_.path -match '^[A-Za-z0-9][\w .-]*\.(ps1|html|cmd|ico|png)$' })  # app files in the top folder only
