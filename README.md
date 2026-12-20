@@ -2,6 +2,19 @@
 
 Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows which files are being written to your SSD. Every change is backed up first and can be undone.
 
+## Updates
+
+<!-- Newest first. Copy a block, change the date, and write what changed. -->
+
+### 2026-12-20
+
+- Renamed to Debloator 2000.
+- New **Can apply** tab: everything you can still change, with advice and a button that selects only the safe ones.
+- New **SSD Guard**: shows which files are written to your drives, can block plain log files, and warns you about heavy writing.
+- Fixed Undo losing the original setting when a change was applied twice.
+- Fixed Undo saying a removed app was back when it was not.
+- Fixed scans failing after an unfinished backup.
+
 ## Run
 
 Double-click `Debloator 2000.cmd` and approve the admin prompt. The window opens and an icon stays in the tray.
