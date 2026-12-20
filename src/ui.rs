@@ -58,7 +58,7 @@ pub struct App {
     store: Store, tx: Sender<Msg>, rx: Receiver<Msg>, ctx: egui::Context,
     busy: bool, status: String, bad: bool, tab: Tab, ask: Option<Ask>,
     data: Option<Data>, off: Option<Vec<OffItem>>, picked: HashSet<String>, choices: BTreeMap<String, bool>, issues: Option<(String, Vec<Issue>)>, autostart: bool, show_notes: bool,
-    started: Option<(String, Instant)>, times: BTreeMap<String, f32>, // running job, and how many seconds each kind took last time
+    bike: egui::TextureHandle, started: Option<(String, Instant)>, times: BTreeMap<String, f32>, // running job, and how many seconds each kind took last time
     drives: Option<Vec<Drive>>, ssd: Option<Report>, cmp: Option<Compare>, update: Option<Update>, repo_dir: String, repo: Option<Vec<String>>, guard: Option<PathBuf>,
 }
 
@@ -78,7 +78,7 @@ impl App {
         let (tx, rx) = channel();
         let store = Store::user();
         let guard = std::env::var("USERPROFILE").ok().map(|h| PathBuf::from(h).join(".claude\\hooks\\repo-guard.ps1")).filter(|p| p.is_file());
-        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, started: None, times: backup::read_json(&store.main.join("job-times.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
+        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, bike: bike(ctx), started: None, times: backup::read_json(&store.main.join("job-times.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
             data: None, off: None, picked: HashSet::new(), drives: None, ssd: None, cmp: None, update: None, repo_dir: String::new(), repo: None, guard };
         app.spawn(false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
         let (tx, ctx, store) = (app.tx.clone(), app.ctx.clone(), app.store.clone());
@@ -521,8 +521,8 @@ impl eframe::App for App {
                         if let Some((job, t)) = &self.started {
                             let (done, left) = progress(t.elapsed().as_secs_f32(), self.times.get(job).copied().unwrap_or_else(|| usual(job)));
                             ui.horizontal(|ui| {
-                                ui.add(egui::ProgressBar::new(done as f32 / 100.).desired_width(ui.available_width() - 210.).desired_height(8.).fill(CYAN));
-                                ui.label(mono(&format!("{done}% · {left}"), 12., SOFT));
+                                ride(ui, &self.bike, done);
+                                ui.label(mono(&format!("{:.0}% · {left}", (done * 100.).floor()), 12., SOFT));
                             });
                         }
                     });
@@ -547,9 +547,9 @@ fn usual(job: &str) -> f32 {
     [("Recording", 75.), ("Backing up", 45.), ("Downloading", 25.), ("Measuring", 22.), ("Looking for problems", 18.), ("Restoring", 12.), ("Undoing", 8.)].iter().find(|j| job.starts_with(j.0)).map_or(5., |j| j.1)
 }
 /// An estimate from time, so it stops at 99% until the job really ends.
-fn progress(elapsed: f32, usual: f32) -> (u32, String) {
+fn progress(elapsed: f32, usual: f32) -> (f32, String) {
     let left = (usual - elapsed).ceil() as u32; // a negative number becomes 0
-    (((elapsed / usual.max(0.5) * 100.) as u32).min(99), match left { 0 => "almost done".into(), s @ 1..=90 => format!("about {s} s left"), s => format!("about {} min left", s.div_ceil(60)) })
+    ((elapsed / usual.max(0.5)).min(0.99), match left { 0 => "almost done".into(), s @ 1..=90 => format!("about {s} s left"), s => format!("about {} min left", s.div_ceil(60)) })
 }
 
 fn relaunch() -> Res<()> {
@@ -637,6 +637,25 @@ fn parts_table(ui: &mut Ui, parts: &[Part]) -> Option<Fix> {
     }
     fix
 }
+fn bike(ctx: &egui::Context) -> egui::TextureHandle {
+    let i = eframe::icon_data::from_png_bytes(include_bytes!("../assets/bike.png")).unwrap_or_default();
+    let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+    ctx.load_texture("bike", img, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))) // mipmaps: it is drawn much smaller
+}
+/// Progress bar with the motorcycle's nose at the current point; it rides in from the left edge.
+fn ride(ui: &mut Ui, bike: &egui::TextureHandle, done: f32) {
+    const H: f32 = 52.;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 210., H + 7.), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Progress"));
+    let p = ui.painter().with_clip_rect(r);
+    let nose = r.left() + r.width() * done;
+    let bar = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 8.), r.max);
+    p.rect_filled(bar, 4, BG);
+    p.rect_filled(bar.with_max_x(nose), 4, CYAN);
+    let bump = (ui.input(|i| i.time) * 16.).sin() as f32 * 0.7; // engine shake
+    let size = vec2(H * bike.aspect_ratio(), H);
+    p.image(bike.id(), egui::Rect::from_min_size(egui::pos2(nose - size.x, r.top() + bump), size), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
+}
 fn logo(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
     let at = |x: f32, y: f32| r.min + vec2(x, y) * (38. / 28.);
@@ -681,11 +700,11 @@ mod tests {
     use super::*;
     #[test]
     fn progress_counts_up_and_never_claims_to_be_done() {
-        assert_eq!(progress(0., 60.), (0, "about 60 s left".into()));
-        assert_eq!(progress(45., 60.), (75, "about 15 s left".into()));
-        assert_eq!(progress(0., 150.), (0, "about 3 min left".into()));
-        assert_eq!(progress(500., 60.), (99, "almost done".into()));
-        assert_eq!(progress(1., 0.), (99, "almost done".into()));
+        assert_eq!(progress(0., 60.), (0., "about 60 s left".into()));
+        assert_eq!(progress(45., 60.), (0.75, "about 15 s left".into()));
+        assert_eq!(progress(0., 150.), (0., "about 3 min left".into()));
+        assert_eq!(progress(500., 60.), (0.99, "almost done".into()));
+        assert_eq!(progress(1., 0.), (0.99, "almost done".into()));
         assert_eq!((usual("Recording every disk write"), usual("Scanning your PC")), (75., 5.));
     }
 }
