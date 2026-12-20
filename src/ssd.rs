@@ -5,7 +5,7 @@ use crate::{
     sys::{self, Res, text},
     tweaks::{Change, Drive, Info, re, read_drives, read_info},
 };
-use std::{collections::HashMap, fs, io::{BufRead, BufReader}, os::windows::fs::MetadataExt, path::Path, sync::LazyLock, time::Duration};
+use std::{collections::HashMap, fs, io::{BufRead, BufReader}, os::windows::fs::MetadataExt, path::Path, sync::LazyLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind { App, System, Security } // only App files may ever be blocked
@@ -85,8 +85,9 @@ fn record(seconds: u64) -> Res<HashMap<String, u64>> {
     let (etl, csv) = (dir.0.join("t.etl").to_string_lossy().into_owned(), dir.0.join("t.csv").to_string_lossy().into_owned());
     sys::run("logman.exe", &["start", "NT Kernel Logger", "-p", "Windows Kernel Trace", "(disk,file)", "-o", &etl, "-ets", "-bs", "256", "-nb", "64", "256"])
         .map_err(|e| format!("Windows' disk trace could not start; another tracing tool may be using it. {e}"))?;
-    std::thread::sleep(Duration::from_secs(seconds));
-    sys::run("logman.exe", &["stop", "NT Kernel Logger", "-ets"])?;
+    let waited = sys::pause(seconds);
+    sys::run("logman.exe", &["stop", "NT Kernel Logger", "-ets"])?; // always, or Windows would keep recording
+    waited?;
     sys::run("tracerpt.exe", &[&etl, "-o", &csv, "-of", "CSV", "-y"])?;
     let raw = parse_trace(BufReader::new(fs::File::open(&csv).map_err(text)?));
     let vol = sys::volumes();
@@ -136,6 +137,7 @@ pub fn driver_fact(raw: &str) -> Option<String> {
 pub fn check(seconds: u64) -> Res<Report> {
     let files = record(seconds)?; // first, so reading the PC's details does not count as writes
     let bytes: u64 = files.values().sum();
+    sys::check_stop()?;
     let (gb_day, top) = summarize(files, seconds, &breakdown::memory().unwrap_or_default());
     let info = read_info()?;
     Ok(Report { mbps: bytes as f64 / seconds as f64 / 1048576., gb_day, fact: driver_fact(&info.nv), drives: read_drives().unwrap_or_default(), top })
@@ -152,6 +154,7 @@ pub fn block(store: &Store, path: &str, app: &str) -> Res<Outcome> {
 mod tests {
     use super::*;
     use crate::backup::tests::Temp;
+    use std::time::Duration;
 
     const HEAD: &str = " 0, 0, 0, 0, 0, 0, 0x0000000000000000, 0, 0, 0, , , {0}, , 1, 0, 0,";
     fn io(id: &str, n: u32) -> String { format!("  DiskIo,  Write,{HEAD} 0, 0x1, {n}, 1, 9, {id}, 0x2, 1, 5\r\n") }
@@ -211,6 +214,21 @@ mod tests {
             println!("{:?} {} {:.1} MB {:.0} GB/day", w.level, w.app, w.mb, w.gb_day);
             for p in &w.parts { println!("    {} | {} | {:?}", p.name, p.size, p.fix) }
         }
+    }
+    /// needs admin: stopping the check must also stop Windows' recording
+    #[test]
+    #[ignore]
+    fn admin_stopping_ends_the_recording() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        let j = std::thread::spawn(move || { sys::stop_with(f); check(60).err() });
+        let on = || sys::run("logman.exe", &["query", "NT Kernel Logger", "-ets"]).is_ok();
+        let t = std::time::Instant::now();
+        while !on() { assert!(t.elapsed().as_secs() < 20, "recording never started"); std::thread::sleep(Duration::from_millis(50)) }
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(j.join().unwrap().as_deref(), Some(sys::STOPPED));
+        println!("stopped after {:?}", t.elapsed());
+        assert!(!on() && t.elapsed().as_secs() < 15);
     }
     /// needs admin: a known 40 MB must be measured, blocked for real, listed, and allowed again
     #[test]

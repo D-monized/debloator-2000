@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     time::Instant,
-    sync::{Arc, atomic::Ordering::SeqCst, mpsc::{Receiver, Sender, channel}},
+    sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}, mpsc::{Receiver, Sender, channel}},
 };
 
 const BG: Color32 = Color32::from_rgb(0x0A, 0x0E, 0x13);
@@ -55,10 +55,10 @@ pub fn choices(s: &Store) -> BTreeMap<String, bool> { backup::read_json(&s.main.
 enum Ask { Apply, Restore, Undo(OffItem), Block { path: String, app: String, blocked: bool }, Update }
 
 pub struct App {
-    store: Store, tx: Sender<Msg>, rx: Receiver<Msg>, ctx: egui::Context,
+    store: Store, tx: Sender<(u64, Msg)>, rx: Receiver<(u64, Msg)>, ctx: egui::Context,
     busy: bool, status: String, bad: bool, tab: Tab, ask: Option<Ask>,
     data: Option<Data>, off: Option<Vec<OffItem>>, picked: HashSet<String>, choices: BTreeMap<String, bool>, issues: Option<(String, Vec<Issue>)>, autostart: bool, show_notes: bool,
-    bike: egui::TextureHandle, started: Option<(String, Instant)>, times: BTreeMap<String, f32>, // running job, and how many seconds each kind took last time
+    bike: egui::TextureHandle, run: u64, started: Option<(String, Instant, Option<Arc<AtomicBool>>)>, times: BTreeMap<String, f32>, // number, name, start and stop flag of the running job; seconds each kind took last time
     drives: Option<Vec<Drive>>, ssd: Option<Report>, cmp: Option<Compare>, update: Option<Update>, repo_dir: String, repo: Option<Vec<String>>, guard: Option<PathBuf>,
 }
 
@@ -78,25 +78,27 @@ impl App {
         let (tx, rx) = channel();
         let store = Store::user();
         let guard = std::env::var("USERPROFILE").ok().map(|h| PathBuf::from(h).join(".claude\\hooks\\repo-guard.ps1")).filter(|p| p.is_file());
-        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, bike: bike(ctx), started: None, times: backup::read_json(&store.main.join("job-times.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
+        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, bike: bike(ctx), run: 0, started: None, times: backup::read_json(&store.main.join("job-times.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
             data: None, off: None, picked: HashSet::new(), drives: None, ssd: None, cmp: None, update: None, repo_dir: String::new(), repo: None, guard };
-        app.spawn(false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
+        app.spawn(0, Arc::default(), false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
         let (tx, ctx, store) = (app.tx.clone(), app.ctx.clone(), app.store.clone());
-        std::thread::spawn(move || watch::run(&store, move |list| { let _ = tx.send(Msg::Issues { list, job: false }); ctx.request_repaint() }));
-        app.spawn(false, |_, _| Msg::Drives(tweaks::read_drives()));
-        app.spawn(false, |_, _| Msg::Update { result: update::check(), quiet: true });
+        std::thread::spawn(move || watch::run(&store, move |list| { let _ = tx.send((0, Msg::Issues { list, job: false })); ctx.request_repaint() }));
+        app.spawn(0, Arc::default(), false, |_, _| Msg::Drives(tweaks::read_drives()));
+        app.spawn(0, Arc::default(), false, |_, _| Msg::Update { result: update::check(), quiet: true });
         app
     }
 
-    fn spawn(&self, changing: bool, f: impl FnOnce(Store, &dyn Fn(&str)) -> Msg + Send + 'static) {
+    /// `run` 0 is for background work; messages of a job that was stopped carry an old number and are ignored
+    fn spawn(&self, run: u64, stop: Arc<AtomicBool>, changing: bool, f: impl FnOnce(Store, &dyn Fn(&str)) -> Msg + Send + 'static) {
         let (tx, ctx, store) = (self.tx.clone(), self.ctx.clone(), self.store.clone());
         if changing { tray::CHANGING.store(true, SeqCst) }
         std::thread::spawn(move || {
-            let say = |s: &str| { let _ = tx.send(Msg::Say(format!("{s}…"))); ctx.request_repaint(); };
+            sys::stop_with(stop);
+            let say = |s: &str| { let _ = tx.send((run, Msg::Say(format!("{s}…")))); ctx.request_repaint(); };
             let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(store, &say)))
                 .unwrap_or_else(|_| Msg::Changed { text: "Something went wrong inside the app. Scan again to see the current state.".into(), bad: true, data: None });
             if changing { tray::CHANGING.store(false, SeqCst) }
-            let _ = tx.send(m);
+            let _ = tx.send((run, m));
             ctx.request_repaint();
         });
     }
@@ -104,9 +106,20 @@ impl App {
     fn job(&mut self, label: &str, changing: bool, f: impl FnOnce(Store, &dyn Fn(&str)) -> Msg + Send + 'static) {
         if self.busy { return }
         self.busy = true;
-        self.started = Some((label.into(), Instant::now()));
+        self.run += 1;
+        let stop = Arc::<AtomicBool>::default();
+        let can_stop = !changing || label.starts_with("Recording"); // half-applied changes are worse than waiting; the SSD check only reads
+        self.started = Some((label.into(), Instant::now(), can_stop.then(|| stop.clone())));
         self.say(format!("{label}…"), false);
-        self.spawn(changing, f);
+        self.spawn(self.run, stop, changing, f);
+    }
+    fn stop(&mut self) {
+        let Some((_, _, Some(flag))) = &self.started else { return };
+        flag.store(true, SeqCst);
+        if tray::CHANGING.load(SeqCst) { return self.say("Stopping…", false) } // the recording has to be switched off first
+        self.run += 1; // it only reads, so let it run out and ignore what it says
+        (self.busy, self.started) = (false, None);
+        self.say(sys::STOPPED, false)
     }
     fn say(&mut self, s: impl Into<String>, bad: bool) { self.status = s.into(); self.bad = bad; }
     fn open(&self) -> impl Iterator<Item = &Tweak> { self.data.iter().flat_map(|d| &d.tweaks).filter(|t| t.status != Status::Done) }
@@ -122,7 +135,8 @@ impl App {
 
     fn receive(&mut self, m: Msg) {
         let finished = !matches!(m, Msg::Say(_) | Msg::Off(_) | Msg::Drives(_) | Msg::Issues { job: false, .. } | Msg::Update { quiet: true, .. });
-        let news = finished || matches!(m, Msg::Update { result: Ok(Some(_)), .. });
+        let stopped = matches!(&self.started, Some((_, _, Some(f))) if f.load(SeqCst));
+        let news = !stopped && finished || matches!(m, Msg::Update { result: Ok(Some(_)), .. });
         if finished { self.busy = false }
         match m {
             Msg::Say(s) => self.say(s, false),
@@ -171,9 +185,9 @@ impl App {
             },
             Msg::Installed(Ok(())) => { self.say("Updated. Debloator 2000 is opening again…", false); if let Err(e) = relaunch() { self.say(format!("Updated, but it could not reopen by itself. Start it again. {e}"), true) } else { tray::quit() } }
             Msg::Repo(Ok(v)) => { self.say(if v.is_empty() { "That folder is clean.".to_string() } else { format!("{} things to look at in that folder.", v.len()) }, !v.is_empty()); self.repo = Some(v) }
-            Msg::Scan(Err(e)) | Msg::Ssd(Err(e)) | Msg::Compare(Err(e)) | Msg::Installed(Err(e)) | Msg::Repo(Err(e)) => self.say(e, true),
+            Msg::Scan(Err(e)) | Msg::Ssd(Err(e)) | Msg::Compare(Err(e)) | Msg::Installed(Err(e)) | Msg::Repo(Err(e)) => { let bad = e != sys::STOPPED; self.say(e, bad) }
         }
-        if finished && let Some((job, t)) = self.started.take() && !self.bad { // a failed job says nothing about the normal time
+        if finished && let Some((job, t, _)) = self.started.take() && !self.bad && !stopped { // a failed job says nothing about the normal time
             self.times.insert(job, t.elapsed().as_secs_f32());
             let _ = backup::write_json(&self.store.main.join("job-times.json"), &self.times);
         }
@@ -497,7 +511,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        while let Ok(m) = self.rx.try_recv() { self.receive(m) }
+        while let Ok((run, m)) = self.rx.try_recv() { if run == 0 || run == self.run { self.receive(m) } }
         if ctx.input(|i| i.viewport().close_requested()) {
             if tray::running() { // closing the window keeps the app in the tray
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -518,13 +532,16 @@ impl eframe::App for App {
                     Frame::new().fill(PANEL).stroke(Stroke::new(1., c.gamma_multiply(0.5))).corner_radius(10).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| { if self.busy { ui.add(egui::Spinner::new().size(16.).color(CYAN)); } ui.add(egui::Label::new(RichText::new(&self.status).color(if self.bad { Color32::from_rgb(0xFF, 0xC4, 0xC4) } else { TEXT })).wrap()) });
-                        if let Some((job, t)) = &self.started {
+                        let mut stop = false;
+                        if let Some((job, t, flag)) = &self.started {
                             let (done, left) = progress(t.elapsed().as_secs_f32(), self.times.get(job).copied().unwrap_or_else(|| usual(job)));
                             ui.horizontal(|ui| {
                                 ride(ui, &self.bike, done);
+                                if let Some(f) = flag { stop = button(ui, "Stop", Look::Warn, !f.load(SeqCst)) }
                                 ui.label(mono(&format!("{:.0}% · {left}", (done * 100.).floor()), 12., SOFT));
                             });
                         }
+                        if stop { self.stop() }
                     });
                     if self.show_notes { self.notes_panel(ui) }
                     self.tiles(ui);
@@ -645,7 +662,7 @@ fn bike(ctx: &egui::Context) -> egui::TextureHandle {
 /// Progress bar with the motorcycle's nose at the current point; it rides in from the left edge.
 fn ride(ui: &mut Ui, bike: &egui::TextureHandle, done: f32) {
     const H: f32 = 52.;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 210., H + 7.), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 300., H + 7.), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Progress"));
     let p = ui.painter().with_clip_rect(r);
     let nose = r.left() + r.width() * done;
@@ -653,8 +670,14 @@ fn ride(ui: &mut Ui, bike: &egui::TextureHandle, done: f32) {
     p.rect_filled(bar, 4, BG);
     p.rect_filled(bar.with_max_x(nose), 4, CYAN);
     let bump = (ui.input(|i| i.time) * 16.).sin() as f32 * 0.7; // engine shake
-    let size = vec2(H * bike.aspect_ratio(), H);
-    p.image(bike.id(), egui::Rect::from_min_size(egui::pos2(nose - size.x, r.top() + bump), size), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
+    // sheet of 25 frames, 5 per row, 4 pixels of padding around each; 10 a second, forward and back so it loops smoothly
+    let (cols, frames, w, tall) = (5usize, 25usize, 250f32, 110f32);
+    let k = (ui.input(|i| i.time) * 10.) as usize % (2 * frames - 2);
+    let k = k.min(2 * frames - 2 - k);
+    let at = egui::pos2((k % cols) as f32 * (w + 8.) + 4., (k / cols) as f32 * (tall + 8.) + 4.);
+    let uv = egui::Rect::from_min_max((at.to_vec2() / bike.resolution_vec2()).to_pos2(), ((at.to_vec2() + vec2(w, tall)) / bike.resolution_vec2()).to_pos2());
+    let size = vec2(H * w / tall, H);
+    p.image(bike.id(), egui::Rect::from_min_size(egui::pos2(nose - size.x, r.top() + bump), size), uv, Color32::WHITE);
 }
 fn logo(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());

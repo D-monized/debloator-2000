@@ -25,6 +25,17 @@ pub fn elevate() -> bool {
     unsafe { ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe).as_ptr(), wide(&args).as_ptr(), std::ptr::null(), 1) as isize > 32 }
 }
 
+// ---------- stopping a job: the worker thread carries its own flag and looks at it while it waits ----------
+pub const STOPPED: &str = "Stopped. Nothing was changed.";
+thread_local!(static STOP: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> = std::cell::RefCell::default());
+pub fn stop_with(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) { STOP.set(flag) }
+pub fn check_stop() -> Res<()> { if STOP.with_borrow(|f| f.load(std::sync::atomic::Ordering::SeqCst)) { Err(STOPPED.into()) } else { Ok(()) } }
+pub fn pause(seconds: u64) -> Res<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while std::time::Instant::now() < end { check_stop()?; std::thread::sleep(std::time::Duration::from_millis(50)) }
+    check_stop()
+}
+
 pub fn documents() -> PathBuf {
     unsafe {
         let mut p = null_mut();
@@ -251,19 +262,19 @@ pub struct Snapshot {
     pub bloat_apps: Option<f64>,
 }
 pub fn round(v: f64, d: i32) -> f64 { (v * 10f64.powi(d)).round() / 10f64.powi(d) }
-pub fn snapshot(seconds: u64, startup_on: usize, bloat_apps: usize) -> Snapshot {
+pub fn snapshot(seconds: u64, startup_on: usize, bloat_apps: usize) -> Res<Snapshot> {
     let c = Counters::new(&[DISK_WRITES, "\\Processor(_Total)\\% Processor Time", "\\System\\Processes"]).ok();
-    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    pause(seconds)?;
     let v = c.map(|c| c.read()).unwrap_or(vec![None; 3]);
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     let mem = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    Snapshot {
+    Ok(Snapshot {
         at: Some(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()), seconds,
         disk_mbps: v[0].map(|x| round(x / 1048576., 2)), cpu_pct: v[1].map(|x| round(x, 1)), processes: v[2],
         ram_gb: mem.then(|| round((m.ullTotalPhys - m.ullAvailPhys) as f64 / 1073741824., 2)),
         services: running_services().map(f64::from), startup_on: Some(startup_on as f64), bloat_apps: Some(bloat_apps as f64),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -306,8 +317,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_job_ends_at_once() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        let t = std::time::Instant::now();
+        let j = std::thread::spawn(move || { stop_with(f); snapshot(30, 0, 0).unwrap_err() });
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(j.join().unwrap(), STOPPED);
+        assert!(t.elapsed().as_secs() < 5 && check_stop().is_ok(), "only the stopped thread may end");
+    }
+    #[test]
     fn counters_and_memory_are_read() {
-        let s = snapshot(1, 0, 0);
+        let s = snapshot(1, 0, 0).unwrap();
         assert!(s.disk_mbps.is_some() && s.cpu_pct.is_some() && s.processes.unwrap() > 10. && s.services.unwrap() > 10. && s.ram_gb.unwrap() > 0.5, "{s:?}");
     }
 }

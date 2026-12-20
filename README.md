@@ -9,6 +9,7 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 ### v2.0.2 (2026-12-20)
 
 - A motorcycle now rides along the progress bar.
+- New **Stop** button for scans, checks and measurements. Applying changes cannot be stopped halfway, so your settings never end up half-changed.
 
 ### v2.0.1 (2026-12-20)
 

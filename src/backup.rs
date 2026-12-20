@@ -119,7 +119,7 @@ impl Store {
         let dir = self.save(&self.main, &changes, &info)?;
         say("Measuring the before state for 15 seconds");
         let (s, b) = counts(&all);
-        let _ = write_json(&dir.join("before.json"), &sys::snapshot(15, s, b)); // only Before/After needs it
+        let _ = sys::snapshot(15, s, b).and_then(|x| write_json(&dir.join("before.json"), &x)); // only Before/After needs it
         let out = todo.iter().map(|t| { say(&format!("Applying: {}", t.what)); Outcome { id: t.id.clone(), error: t.changes.iter().try_for_each(Change::apply).err() } }).collect();
         Ok((out, point))
     }
@@ -159,7 +159,7 @@ impl Store {
             changed.push(match all.iter().find(|t| t.id == e.id) { Some(t) => (t.what.clone(), t.status == Status::Done), None => (tweaks::describe(&e.id, &e.change).1, true) });
         }
         let (s, b) = counts(&all);
-        let after = sys::snapshot(15, s, b);
+        let after = sys::snapshot(15, s, b)?;
         // the very first runs saved no before-measurement: rebuild what the backup proves, leave the rest unknown
         let before: Snapshot = read_json(&last.dir.join("before.json"))
             .unwrap_or_else(|_| Snapshot { startup_on: after.startup_on.map(|x| x + startups), bloat_apps: after.bloat_apps.map(|x| x + apps), ..Default::default() });
