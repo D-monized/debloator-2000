@@ -1,10 +1,11 @@
 //! Tray icon on its own thread: reopen, quit, and the background SSD warning. Works while the window is hidden.
-use crate::sys::{Counters, DISK_WRITES, wide};
+use crate::{backup::{Store, read_json, write_json}, ssd, sys::{self, Counters, DISK_WRITES, wide}};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
-    sync::{OnceLock, atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}},
+    sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -17,6 +18,8 @@ static QUIT_EVENT: AtomicIsize = AtomicIsize::new(0);
 static LEAVING: AtomicBool = AtomicBool::new(false);
 /// true while settings are being changed: quitting then would stop halfway
 pub static CHANGING: AtomicBool = AtomicBool::new(false);
+/// the notification button; "Still working" ignores it because it answers your own click
+pub static NOTIFY: AtomicBool = AtomicBool::new(true);
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_LEAVE: u32 = WM_APP + 2;
 static WINDOW: AtomicIsize = AtomicIsize::new(0); // the tray's own hidden window
@@ -29,6 +32,7 @@ pub fn quit() { LEAVING.store(true, SeqCst); let w = WINDOW.load(SeqCst); if w !
 /// Straight through Windows: egui does not act on messages while its window is hidden.
 fn show() {
     let w = APP.load(SeqCst) as HWND;
+    if w.is_null() { std::thread::spawn(sys::elevate); return } // background mode has no window: the full app replaces it
     unsafe { ShowWindow(w, if IsIconic(w) != 0 { SW_RESTORE } else { SW_SHOW }); SetForegroundWindow(w); }
     if let Some(c) = CTX.get() { c.request_repaint() }
 }
@@ -58,6 +62,39 @@ fn balloon(h: HWND, title: &str, text: &str, warn: bool) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d); }
 }
 
+pub fn in_front() -> bool { let w = APP.load(SeqCst); w != 0 && unsafe { GetForegroundWindow() } as isize == w }
+/// A Windows pop-up, if they are switched on.
+pub fn popup(title: &str, text: &str, warn: bool) {
+    for _ in 0..50 { if running() { break } std::thread::sleep(std::time::Duration::from_millis(100)) } // the icon may still be starting
+    if NOTIFY.load(SeqCst) && running() { balloon(WINDOW.load(SeqCst) as HWND, title, text, warn) }
+}
+
+/// What the bell in the app shows; kept even when pop-ups are off.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Note { pub at: String, pub title: String, pub text: String, #[serde(default)] pub warn: bool, #[serde(default)] pub read: bool }
+static NOTES: Mutex<Vec<Note>> = Mutex::new(vec![]); // newest first
+fn notes_file() -> std::path::PathBuf { Store::user().main.join("notifications.json") }
+fn lock() -> std::sync::MutexGuard<'static, Vec<Note>> { NOTES.lock().unwrap_or_else(|e| e.into_inner()) }
+pub fn load_notes() { *lock() = read_json(&notes_file()).unwrap_or_default() }
+pub fn notes() -> Vec<Note> { lock().clone() }
+pub fn unread() -> usize { lock().iter().filter(|n| !n.read).count() }
+/// marks everything as read, or empties the list
+pub fn seen(clear: bool) { let mut v = lock(); if clear { v.clear() } else { v.iter_mut().for_each(|n| n.read = true) } let _ = write_json(&notes_file(), &*v); }
+fn remember(v: &mut Vec<Note>, n: Note) { v.insert(0, n); v.truncate(50) }
+/// Saves it in the app's list and shows the pop-up.
+pub fn notify(title: &str, text: &str, warn: bool) {
+    { let mut v = lock(); remember(&mut v, Note { at: sys::stamp(), title: title.into(), text: text.into(), warn, read: false }); let _ = write_json(&notes_file(), &*v); }
+    if let Some(c) = CTX.get() { c.request_repaint() }
+    popup(title, text, warn)
+}
+
+/// Says who it is: records the real writes for 20 seconds (needs admin).
+fn explain(gb: f64) {
+    let who = (sys::is_admin() && !CHANGING.swap(true, SeqCst)).then(|| { let r = ssd::check(20); CHANGING.store(false, SeqCst); r }).and_then(Result::ok)
+        .map(|r| r.top.iter().take(3).map(|w| format!("{} {:.0} GB/day", w.app, w.gb_day)).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty());
+    notify(&format!("Heavy SSD writing: about {gb:.0} GB a day"), &match who { Some(w) => format!("Busiest now: {w}. Normal while downloading, installing or recording."), None => "For 30 minutes already. If you are not downloading or recording, press Check SSD writes in the app to see who it is.".into() }, true);
+}
+
 /// 30 minutes in a row above 100 GB a day; true once per episode
 fn heavy(hot: &mut u32, bytes_per_second: f64) -> Option<f64> {
     let gb = bytes_per_second * 86400. / 1073741824.;
@@ -77,7 +114,7 @@ fn tick(h: HWND) {
         let v = w.disk.as_ref()?.read().first().copied().flatten()?;
         heavy(&mut w.hot, v)
     });
-    if let Some(gb) = gb { balloon(h, "Something keeps writing to your SSD", &format!("About {gb:.0} GB a day for 30 minutes. If you are not downloading or recording, open Debloator 2000 and press Check SSD writes."), true) }
+    if let Some(gb) = gb { std::thread::spawn(move || explain(gb)); }
 }
 
 unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -111,9 +148,10 @@ unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     0
 }
 
-pub fn start(ctx: egui::Context, app: isize, quit_event: isize) {
+/// `ctx` and `app` are missing in background mode
+pub fn start(ctx: Option<egui::Context>, app: isize, quit_event: isize) {
     APP.store(app, SeqCst);
-    let _ = CTX.set(ctx);
+    if let Some(c) = ctx { let _ = CTX.set(c); }
     QUIT_EVENT.store(quit_event, SeqCst);
     std::thread::spawn(|| unsafe {
         let (class, inst) = (wide("Debloator2000Tray"), GetModuleHandleW(null()));
@@ -128,7 +166,7 @@ pub fn start(ctx: egui::Context, app: isize, quit_event: isize) {
         ChangeWindowMessageFilterEx(h, WATCH.with_borrow(|w| w.taskbar), MSGFLT_ALLOW, null_mut()); // Explorer is not admin, we are
         add(h);
         WINDOW.store(h as isize, SeqCst);
-        balloon(h, "Debloator 2000 is running", "Close the window anytime. It stays in the tray: click the icon to reopen, right-click > Quit to stop.", false);
+        if APP.load(SeqCst) != 0 && NOTIFY.load(SeqCst) { balloon(h, "Debloator 2000 is running", "Close the window anytime. It stays in the tray: click the icon to reopen, right-click > Quit to stop.", false) }
         SetTimer(h, 1, 500, None);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { TranslateMessage(&m); DispatchMessageW(&m); }
@@ -147,6 +185,12 @@ mod tests {
         let fast = 200. * 1073741824. / 86400.;
         let v: Vec<bool> = [fast, fast, 0., fast, fast, fast, fast].iter().map(|b| heavy(&mut hot, *b).is_some()).collect();
         assert_eq!(v, [false, false, false, false, false, true, false]);
+    }
+    #[test]
+    fn keeps_the_newest_notifications() {
+        let mut v = vec![];
+        for i in 0..60 { remember(&mut v, Note { at: String::new(), title: i.to_string(), text: String::new(), warn: false, read: false }) }
+        assert_eq!((v.len(), v[0].title.as_str(), v[49].title.as_str()), (50, "59", "10"));
     }
     #[test]
     fn long_text_is_cut_safely() { let mut b = [1u16; 4]; put(&mut b, "abcdef"); assert_eq!(unwide(&b), "abc"); }

@@ -7,11 +7,12 @@ mod tray;
 mod tweaks;
 mod ui;
 mod update;
+mod watch;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
+use std::ptr::null;
+use windows_sys::Win32::{Foundation::*, System::Threading::*};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,10 +22,9 @@ fn main() {
     }
     let user = std::env::var("USERNAME").unwrap_or_default();
     let view_only = has("--no-admin"); // for testing the window: never elevates and never replaces your running copy
-    if !sys::is_admin() && !view_only {
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let r = unsafe { ShellExecuteW(null_mut(), sys::wide("runas").as_ptr(), sys::wide(&exe).as_ptr(), sys::wide(&format!("--caller \"{user}\"")).as_ptr(), null(), SW_SHOWNORMAL) };
-        if r as isize <= 32 { tray::message("Debloator 2000 needs administrator rights to read and change Windows settings. Open it again and choose Yes.") }
+    let background = has("--background"); // started by Windows: tray icon and problem check only, no window, no admin
+    if !sys::is_admin() && !view_only && !background {
+        if !sys::elevate() { tray::message("Debloator 2000 needs administrator rights to read and change Windows settings. Open it again and choose Yes.") }
         return;
     }
     // a different admin account would change ITS settings and apps, not yours
@@ -39,6 +39,7 @@ fn main() {
             let m = CreateMutexW(null(), 0, sys::wide("Local\\PcFixHud.Running").as_ptr());
             let mine = |ms| matches!(WaitForSingleObject(m, ms), WAIT_OBJECT_0 | WAIT_ABANDONED);
             if !mine(0) {
+                if background { return } // the full app is open and already checks
                 SetEvent(ev);
                 if !mine(15000) { ResetEvent(ev); return tray::message("Debloator 2000 is already open and still working. Wait until it is finished, or right-click its tray icon > Quit Debloator 2000.") }
             }
@@ -46,10 +47,15 @@ fn main() {
         }
         if let Ok(e) = std::env::current_exe() { let _ = std::fs::remove_file(e.with_extension("old.exe")); } // left over from the last update
     }
+    let store = backup::Store::user();
+    tray::NOTIFY.store(ui::choices(&store).get(ui::NOTIFICATIONS).copied().unwrap_or(true), std::sync::atomic::Ordering::SeqCst);
+    tray::load_notes();
+    if background { tray::start(None, 0, quit); watch::run(&store, |_| {}) }
+    if watch::autostart() && !view_only { let _ = watch::set_autostart(true); } // the program may have been moved
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../pcfix-192.png")).unwrap_or_default();
     let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Debloator 2000").with_inner_size([1280., 900.]).with_min_inner_size([980., 560.]).with_icon(icon), ..Default::default() };
     let r = eframe::run_native("Debloator 2000", opt, Box::new(move |cc| {
-        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) { tray::start(cc.egui_ctx.clone(), h.hwnd.get(), quit) }
+        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) { tray::start(Some(cc.egui_ctx.clone()), h.hwnd.get(), quit) }
         Ok(Box::new(ui::App::new(&cc.egui_ctx)))
     }));
     if let Err(e) = r { tray::message(&format!("The window could not be opened: {e}")) }

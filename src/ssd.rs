@@ -119,7 +119,7 @@ fn summarize(files: HashMap<String, u64>, seconds: u64) -> (f64, Vec<Writer>) {
     (total, top)
 }
 
-fn driver_fact(raw: &str) -> Option<String> {
+pub fn driver_fact(raw: &str) -> Option<String> {
     let d: String = raw.chars().filter(char::is_ascii_digit).collect();
     let n: u32 = d.get(d.len().checked_sub(5)?..)?.parse().ok()?;
     let v = format!("NVIDIA driver {}.{:02}", n / 100, n % 100);

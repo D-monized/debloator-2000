@@ -50,7 +50,7 @@ pub struct Info { pub apps: HashMap<String, Option<String>>, pub tasks: Vec<Task
 pub struct Drive { pub name: String, pub health: String, pub wear: Option<f64>, pub temp: Option<f64> }
 
 const NV_TASK: &str = "NvDriverUpdateCheckDaily*";
-fn ask<T: serde::de::DeserializeOwned>(script: &str, vars: &[(&str, &str)]) -> Res<T> { serde_json::from_str(&sys::ps(script, vars)?).map_err(|e| format!("Windows gave an unexpected answer about this PC: {e}")) }
+pub fn ask<T: serde::de::DeserializeOwned>(script: &str, vars: &[(&str, &str)]) -> Res<T> { serde_json::from_str(&sys::ps(script, vars)?).map_err(|e| format!("Windows gave an unexpected answer about this PC: {e}")) }
 pub fn read_info() -> Res<Info> {
     let tasks = std::thread::spawn(|| ask::<Vec<TaskState>>(r#"$t = @(Get-ScheduledTask -TaskName $env:T -ErrorAction SilentlyContinue | % { @{ Path = $_.TaskPath; Name = $_.TaskName; Disabled = ("$($_.State)" -eq 'Disabled') } }); ConvertTo-Json -Compress -InputObject $t"#, &[("T", NV_TASK)]));
     let mut info: Info = ask(r#"

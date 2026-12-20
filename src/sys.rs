@@ -18,6 +18,13 @@ pub fn unwide(b: &[u16]) -> String { String::from_utf16_lossy(&b[..b.iter().posi
 pub fn stamp() -> String { chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string() }
 pub fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
 
+/// Starts this program again as admin; false if you chose No.
+pub fn elevate() -> bool {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let args = format!("--caller \"{}\"", std::env::var("USERNAME").unwrap_or_default());
+    unsafe { ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe).as_ptr(), wide(&args).as_ptr(), std::ptr::null(), 1) as isize > 32 }
+}
+
 pub fn documents() -> PathBuf {
     unsafe {
         let mut p = null_mut();

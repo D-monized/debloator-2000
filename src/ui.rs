@@ -6,6 +6,7 @@ use crate::{
     tray,
     tweaks::{self, Drive, Status, Tweak, Verdict},
     update::{self, Update},
+    watch::{self, Issue},
 };
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use std::{
@@ -44,13 +45,17 @@ enum Msg {
     Update { result: Res<Option<Update>>, quiet: bool },
     Installed(Res<()>),
     Repo(Res<Vec<String>>),
+    Issues { list: Vec<Issue>, job: bool },
 }
+/// saved next to the tweak choices
+pub const NOTIFICATIONS: &str = "notifications";
+pub fn choices(s: &Store) -> BTreeMap<String, bool> { backup::read_json(&s.main.join("choices.json")).unwrap_or_default() }
 enum Ask { Apply, Restore, Undo(OffItem), Block { path: String, app: String, blocked: bool }, Update }
 
 pub struct App {
     store: Store, tx: Sender<Msg>, rx: Receiver<Msg>, ctx: egui::Context,
     busy: bool, status: String, bad: bool, tab: Tab, ask: Option<Ask>,
-    data: Option<Data>, off: Option<Vec<OffItem>>, picked: HashSet<String>, choices: BTreeMap<String, bool>,
+    data: Option<Data>, off: Option<Vec<OffItem>>, picked: HashSet<String>, choices: BTreeMap<String, bool>, issues: Option<(String, Vec<Issue>)>, autostart: bool, show_notes: bool,
     drives: Option<Vec<Drive>>, ssd: Option<Report>, cmp: Option<Compare>, update: Option<Update>, repo_dir: String, repo: Option<Vec<String>>, guard: Option<PathBuf>,
 }
 
@@ -70,9 +75,11 @@ impl App {
         let (tx, rx) = channel();
         let store = Store::user();
         let guard = std::env::var("USERPROFILE").ok().map(|h| PathBuf::from(h).join(".claude\\hooks\\repo-guard.ps1")).filter(|p| p.is_file());
-        let app = App { choices: backup::read_json(&store.main.join("choices.json")).unwrap_or_default(), store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
+        let app = App { choices: choices(&store), issues: None, autostart: watch::autostart(), show_notes: false, store, tx, rx, ctx: ctx.clone(), busy: false, status: "Loading what is turned off…".into(), bad: false, tab: Tab::Off, ask: None,
             data: None, off: None, picked: HashSet::new(), drives: None, ssd: None, cmp: None, update: None, repo_dir: String::new(), repo: None, guard };
         app.spawn(false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
+        let (tx, ctx, store) = (app.tx.clone(), app.ctx.clone(), app.store.clone());
+        std::thread::spawn(move || watch::run(&store, move |list| { let _ = tx.send(Msg::Issues { list, job: false }); ctx.request_repaint() }));
         app.spawn(false, |_, _| Msg::Drives(tweaks::read_drives()));
         app.spawn(false, |_, _| Msg::Update { result: update::check(), quiet: true });
         app
@@ -110,7 +117,9 @@ impl App {
     }
 
     fn receive(&mut self, m: Msg) {
-        if !matches!(m, Msg::Say(_) | Msg::Off(_) | Msg::Drives(_) | Msg::Update { quiet: true, .. }) { self.busy = false }
+        let finished = !matches!(m, Msg::Say(_) | Msg::Off(_) | Msg::Drives(_) | Msg::Issues { job: false, .. } | Msg::Update { quiet: true, .. });
+        let news = finished || matches!(m, Msg::Update { result: Ok(Some(_)), .. });
+        if finished { self.busy = false }
         match m {
             Msg::Say(s) => self.say(s, false),
             Msg::Off(r) => {
@@ -119,6 +128,10 @@ impl App {
                     Ok(v) => { if !self.busy { self.say(format!("{} things are turned off (see the Turned off tab). Press Scan my PC to look for more to fix.", v.len()), false) } self.off = Some(v) }
                     Err(e) => if !self.busy { self.say(format!("Could not load what is turned off: {e}"), true) },
                 }
+            }
+            Msg::Issues { list, job } => {
+                if job { self.say(if list.is_empty() { "No problems found on this PC.".into() } else { format!("{} found on this PC. See PC Health.", count(list.len(), "problem")) }, !list.is_empty()) }
+                self.issues = Some((chrono::Local::now().format("%H:%M").to_string(), list))
             }
             Msg::Drives(r) => self.drives = Some(r.unwrap_or_default()),
             Msg::Scan(Ok(d)) => { self.take(d); self.tab = Tab::Can; let n = self.open().count(); self.say(format!("Scan done. {n} things you can change are listed in the Can apply tab."), false) }
@@ -156,6 +169,7 @@ impl App {
             Msg::Repo(Ok(v)) => { self.say(if v.is_empty() { "That folder is clean.".to_string() } else { format!("{} things to look at in that folder.", v.len()) }, !v.is_empty()); self.repo = Some(v) }
             Msg::Scan(Err(e)) | Msg::Ssd(Err(e)) | Msg::Compare(Err(e)) | Msg::Installed(Err(e)) | Msg::Repo(Err(e)) => self.say(e, true),
         }
+        if news && !tray::in_front() { let (s, bad) = (self.status.clone(), self.bad); std::thread::spawn(move || tray::notify("Debloator 2000", &s, bad)); }
     }
 
     fn scan(&mut self) { self.job("Scanning your PC", false, |s, _| Msg::Scan(load(&s))) }
@@ -197,6 +211,7 @@ impl App {
     // ---------- panels ----------
     fn header(&mut self, ui: &mut Ui) {
         panel(ui, |ui| {
+            let wide = ui.available_width() > 1180.;
             ui.horizontal(|ui| {
                 logo(ui);
                 ui.add_space(6.);
@@ -205,19 +220,76 @@ impl App {
                     ui.label(bold("DEBLOATOR 2000", 21.));
                     ui.label(mono(&self.data.as_ref().map_or("NOT SCANNED YET".into(), |d| d.sys.to_uppercase()), 11., MUTED));
                 });
+                if wide { ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.actions(ui)); }
+            });
+            if !wide { ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.), Layout::right_to_left(Align::Center), |ui| self.actions(ui)); }
+        });
+    }
+    fn actions(&mut self, ui: &mut Ui) {
+        let idle = !self.busy;
+        if button(ui, "Quit", Look::Plain, true) { tray::quit() }
+        let new = tray::unread();
+        let r = ui.add(egui::Button::new(bold(&if new > 0 { format!("🔔 {new}") } else { "🔔".into() }, 14.).color(if new > 0 { AMBER } else { TEXT })).fill(if self.show_notes { CYAN_BG } else { PANEL }).stroke(Stroke::new(1., if new > 0 { AMBER } else { LINE2 })).corner_radius(8).min_size(vec2(44., 36.)));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Notifications, {new} new")));
+        if r.on_hover_text("Notifications").clicked() {
+            self.show_notes = !self.show_notes;
+            if !self.show_notes { tray::seen(false) } // the new ones stay marked while the list is open
+        }
+        let has = self.update.is_some();
+        if button(ui, if has { "Update now" } else { "Check for updates" }, if has { Look::Primary } else { Look::Plain }, idle) {
+            if has { self.ask = Some(Ask::Update) } else { self.job("Checking GitHub for a new version", false, |_, _| Msg::Update { result: update::check(), quiet: false }) }
+        }
+        let n = self.open().filter(|t| self.picked.contains(&t.id)).count();
+        let label = if self.data.is_some() { format!("Back up + apply {n}") } else { "Back up + apply".into() };
+        if button(ui, &label, if self.data.is_some() { Look::Primary } else { Look::Plain }, idle && n > 0) { self.ask = Some(Ask::Apply) }
+        if self.data.as_ref().is_some_and(|d| d.last.is_some()) && button(ui, "Restore last backup", Look::Warn, idle) { self.ask = Some(Ask::Restore) }
+        if button(ui, if self.data.is_some() { "Rescan" } else { "Scan my PC" }, if self.data.is_some() { Look::Plain } else { Look::Primary }, idle) { self.scan() }
+    }
+    fn notes_panel(&mut self, ui: &mut Ui) {
+        panel(ui, |ui| {
+            let list = tray::notes();
+            ui.horizontal(|ui| {
+                ui.label(bold("NOTIFICATIONS", 16.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let idle = !self.busy;
-                    if button(ui, "Quit", Look::Plain, true) { tray::quit() }
-                    let has = self.update.is_some();
-                    if button(ui, if has { "Update now" } else { "Check for updates" }, if has { Look::Primary } else { Look::Plain }, idle) {
-                        if has { self.ask = Some(Ask::Update) } else { self.job("Checking GitHub for a new version", false, |_, _| Msg::Update { result: update::check(), quiet: false }) }
+                    if button(ui, "Close list", Look::Plain, true) { self.show_notes = false; tray::seen(false) }
+                    if button(ui, "Clear all", Look::Plain, !list.is_empty()) { tray::seen(true) }
+                    let on = tray::NOTIFY.load(SeqCst);
+                    if button(ui, if on { "Windows pop-ups: on" } else { "Windows pop-ups: off" }, if on { Look::Active } else { Look::Plain }, true) {
+                        tray::NOTIFY.store(!on, SeqCst);
+                        self.say(if on { "Pop-ups are off. Notifications still appear in this list." } else { "Pop-ups are on, and a test was sent. If you don't see it, check Windows Settings > System > Notifications." }, false);
+                        self.choose(vec![(NOTIFICATIONS.into(), !on)]);
+                        if !on { std::thread::spawn(|| tray::popup("Notifications are on", "Debloator 2000 tells you here about new problems and finished jobs.", false)); }
                     }
-                    let n = self.open().filter(|t| self.picked.contains(&t.id)).count();
-                    let label = if self.data.is_some() { format!("Back up + apply {n}") } else { "Back up + apply".into() };
-                    if button(ui, &label, if self.data.is_some() { Look::Primary } else { Look::Plain }, idle && n > 0) { self.ask = Some(Ask::Apply) }
-                    if self.data.as_ref().is_some_and(|d| d.last.is_some()) && button(ui, "Restore last backup", Look::Warn, idle) { self.ask = Some(Ask::Restore) }
-                    if button(ui, if self.data.is_some() { "Rescan" } else { "Scan my PC" }, if self.data.is_some() { Look::Plain } else { Look::Primary }, idle) { self.scan() }
                 });
+            });
+            if list.is_empty() { ui.label(RichText::new("Nothing yet. Problems, heavy SSD writing and finished jobs show up here.").color(MUTED)); return }
+            let w = widths(ui, &[0.18, 0.82]);
+            egui::ScrollArea::vertical().max_height(340.).show(ui, |ui| for n in &list {
+                row(ui, &w, |ui, i| if i == 0 { ui.label(mono(&when(&n.at), 12., if n.read { MUTED } else { CYAN })); } else {
+                    ui.label(bold(&n.title, 14.).color(if n.warn { AMBER } else { TEXT }));
+                    ui.label(RichText::new(&n.text).color(SOFT));
+                });
+            });
+        });
+    }
+    fn health(&mut self, ui: &mut Ui) {
+        panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(bold("PC HEALTH · problems found by itself", 16.));
+                    ui.label(small(&self.issues.as_ref().map_or("Checking your PC in the background…".into(), |i| format!("Last checked {}. Checks again every 30 minutes, also from the tray.", i.0))));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| if button(ui, "Check now", Look::Plain, !self.busy) { self.job("Looking for problems", false, |s, _| Msg::Issues { list: watch::check(&s), job: true }) });
+            });
+            match &self.issues {
+                Some((_, v)) if v.is_empty() => note(ui, "OK", CYAN, "No problems found."),
+                Some((_, v)) => for i in v { note(ui, "ISSUE", AMBER, &format!("{}. {}", i.title.trim_end_matches('.'), i.help)) },
+                None => {}
+            }
+            ui.horizontal(|ui| {
+                let on = self.autostart;
+                if switch(ui, on, true, if on { "ON" } else { "OFF" }, "Start with Windows") { match watch::set_autostart(!on) { Ok(()) => self.autostart = !on, Err(e) => self.say(format!("Could not change this: {e}"), true) } }
+                ui.label(small("Start with Windows: keeps checking from the tray after sign-in, without admin rights."));
             });
         });
     }
@@ -422,7 +494,9 @@ impl eframe::App for App {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| { if self.busy { ui.add(egui::Spinner::new().size(16.).color(CYAN)); } ui.add(egui::Label::new(RichText::new(&self.status).color(if self.bad { Color32::from_rgb(0xFF, 0xC4, 0xC4) } else { TEXT })).wrap()) });
                     });
+                    if self.show_notes { self.notes_panel(ui) }
                     self.tiles(ui);
+                    self.health(ui);
                     self.ssd_panel(ui);
                     self.compare_panel(ui);
                     self.tweaks_panel(ui);
@@ -521,6 +595,10 @@ fn theme(ctx: &egui::Context) {
             f.font_data.insert(file.into(), Arc::new(egui::FontData::from_owned(b)));
             f.families.entry(fam).or_default().insert(0, file.into());
         }
+    }
+    if let Ok(b) = std::fs::read(format!("{dir}seguisym.ttf")) { // has the bell
+        f.font_data.insert("symbols".into(), Arc::new(egui::FontData::from_owned(b)));
+        for v in f.families.values_mut() { v.insert(1.min(v.len()), "symbols".into()) }
     }
     ctx.set_fonts(f);
     ctx.set_theme(egui::Theme::Dark);
