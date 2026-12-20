@@ -404,7 +404,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             if tray::running() { // closing the window keeps the app in the tray
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                tray::hide();
             } else if tray::CHANGING.load(SeqCst) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.say("Still working. Close the window when this is finished.", true);

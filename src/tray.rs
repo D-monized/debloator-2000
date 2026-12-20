@@ -19,20 +19,20 @@ static LEAVING: AtomicBool = AtomicBool::new(false);
 pub static CHANGING: AtomicBool = AtomicBool::new(false);
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_LEAVE: u32 = WM_APP + 2;
-static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static WINDOW: AtomicIsize = AtomicIsize::new(0); // the tray's own hidden window
+static APP: AtomicIsize = AtomicIsize::new(0); // the app's window
 
 pub fn running() -> bool { WINDOW.load(SeqCst) != 0 }
 /// asks for a clean exit; waits until running changes are done
 pub fn quit() { LEAVING.store(true, SeqCst); let w = WINDOW.load(SeqCst); if w != 0 { unsafe { PostMessageW(w as HWND, WM_LEAVE, 0, 0); } } else { std::process::exit(0) } }
 
+/// Straight through Windows: egui does not act on messages while its window is hidden.
 fn show() {
-    if let Some(c) = CTX.get() {
-        c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        c.send_viewport_cmd(egui::ViewportCommand::Focus);
-        c.request_repaint();
-    }
+    let w = APP.load(SeqCst) as HWND;
+    unsafe { ShowWindow(w, if IsIconic(w) != 0 { SW_RESTORE } else { SW_SHOW }); SetForegroundWindow(w); }
+    if let Some(c) = CTX.get() { c.request_repaint() }
 }
+pub fn hide() { unsafe { ShowWindow(APP.load(SeqCst) as HWND, SW_HIDE); } }
 
 struct Watch { disk: Option<Counters>, hot: u32, ticks: u32, taskbar: u32 }
 thread_local!(static WATCH: RefCell<Watch> = const { RefCell::new(Watch { disk: None, hot: 0, ticks: 0, taskbar: 0 }) });
@@ -84,6 +84,7 @@ unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     match msg {
         WM_TIMER => tick(h),
         WM_LEAVE => {
+            LEAVING.store(true, SeqCst);
             if CHANGING.load(SeqCst) { balloon(h, "Still working", "Debloator 2000 closes by itself when the changes are finished.", false) }
             tick(h)
         }
@@ -110,7 +111,8 @@ unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     0
 }
 
-pub fn start(ctx: egui::Context, quit_event: isize) {
+pub fn start(ctx: egui::Context, app: isize, quit_event: isize) {
+    APP.store(app, SeqCst);
     let _ = CTX.set(ctx);
     QUIT_EVENT.store(quit_event, SeqCst);
     std::thread::spawn(|| unsafe {

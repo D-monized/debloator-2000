@@ -9,6 +9,7 @@ mod ui;
 mod update;
 
 use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
 
@@ -48,7 +49,7 @@ fn main() {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../pcfix-192.png")).unwrap_or_default();
     let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Debloator 2000").with_inner_size([1280., 900.]).with_min_inner_size([980., 560.]).with_icon(icon), ..Default::default() };
     let r = eframe::run_native("Debloator 2000", opt, Box::new(move |cc| {
-        if !view_only { tray::start(cc.egui_ctx.clone(), quit) }
+        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) { tray::start(cc.egui_ctx.clone(), h.hwnd.get(), quit) }
         Ok(Box::new(ui::App::new(&cc.egui_ctx)))
     }));
     if let Err(e) = r { tray::message(&format!("The window could not be opened: {e}")) }

@@ -121,7 +121,13 @@ impl Change {
                 _ => Err("the backup entry is incomplete".into()),
             },
             Change::Svc { name, .. } => match (s.exists, s.start) {
-                (Some(true), Some(n)) => set_start(name, n, s.delayed.as_ref().and_then(Value::as_i64) == Some(1)),
+                (Some(true), Some(n)) => {
+                    set_start(name, n, s.delayed.as_ref().and_then(Value::as_i64) == Some(1))?;
+                    match &s.delayed { // sc.exe resets this flag for anything but automatic start
+                        Some(v) if v.is_i64() => sys::reg_write(&service(name), "DelayedAutostart", "DWord", v),
+                        _ => sys::reg_delete(&service(name), "DelayedAutostart"),
+                    }
+                }
                 _ => Ok(()),
             },
             Change::Task { .. } => s.tasks.iter().flatten().filter(|t| !t.disabled)

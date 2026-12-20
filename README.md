@@ -43,6 +43,23 @@ Press **Check for updates** (or **Update now** when it lights up). Every file is
 
 Test: `powershell -ExecutionPolicy Bypass -File PcFix.ps1 -SelfTest`
 
+## Rust version
+
+A native program with [egui](https://github.com/emilk/egui) instead of the scripts and the web page. Same checks, same backups: each version can undo what the other one changed.
+
+Build it with [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools: `cargo build --release`. The program is `target\release\debloator-2000.exe`. If the build fails in a deeply nested folder, move the project to a shorter path.
+
+| File | What it does |
+|---|---|
+| `src/tweaks.rs` | What can be changed, and how to apply and undo it |
+| `src/backup.rs` | Backups, undo, restore, before/after |
+| `src/ssd.rs` | The SSD write check and log blocking |
+| `src/update.rs` | Updates from GitHub Releases |
+| `src/ui.rs`, `src/tray.rs` | The window and the tray icon |
+| `src/sys.rs` | Registry, services, file rules, counters |
+
+Test: `cargo test`. Tests that really change Windows need an admin terminal: `cargo test admin_ -- --ignored --test-threads=1`
+
 ## Limits
 
 - Needs Windows 11 with Windows PowerShell 5.1 and an administrator account.
