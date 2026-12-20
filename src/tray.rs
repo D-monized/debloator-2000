@@ -1,5 +1,5 @@
 //! Tray icon on its own thread: reopen, quit, and the background SSD warning. Works while the window is hidden.
-use crate::{backup::{Store, read_json, write_json}, ssd, sys::{self, Counters, DISK_WRITES, wide}};
+use crate::{backup::{Store, read_json, write_json}, breakdown::Group, ssd, sys::{self, Counters, DISK_WRITES, wide}};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,7 +71,7 @@ pub fn popup(title: &str, text: &str, warn: bool) {
 
 /// What the bell in the app shows; kept even when pop-ups are off.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Note { pub at: String, pub title: String, pub text: String, #[serde(default)] pub warn: bool, #[serde(default)] pub read: bool }
+pub struct Note { pub at: String, pub title: String, pub text: String, #[serde(default)] pub warn: bool, #[serde(default)] pub read: bool, #[serde(default)] pub groups: Vec<Group> }
 static NOTES: Mutex<Vec<Note>> = Mutex::new(vec![]); // newest first
 fn notes_file() -> std::path::PathBuf { Store::user().main.join("notifications.json") }
 fn lock() -> std::sync::MutexGuard<'static, Vec<Note>> { NOTES.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -82,17 +82,20 @@ pub fn unread() -> usize { lock().iter().filter(|n| !n.read).count() }
 pub fn seen(clear: bool) { let mut v = lock(); if clear { v.clear() } else { v.iter_mut().for_each(|n| n.read = true) } let _ = write_json(&notes_file(), &*v); }
 fn remember(v: &mut Vec<Note>, n: Note) { v.insert(0, n); v.truncate(50) }
 /// Saves it in the app's list and shows the pop-up.
-pub fn notify(title: &str, text: &str, warn: bool) {
-    { let mut v = lock(); remember(&mut v, Note { at: sys::stamp(), title: title.into(), text: text.into(), warn, read: false }); let _ = write_json(&notes_file(), &*v); }
+pub fn notify(title: &str, text: &str, warn: bool) { notify_with(title, text, warn, vec![]) }
+fn notify_with(title: &str, text: &str, warn: bool, groups: Vec<Group>) {
+    { let mut v = lock(); remember(&mut v, Note { at: sys::stamp(), title: title.into(), text: text.into(), warn, read: false, groups }); let _ = write_json(&notes_file(), &*v); }
     if let Some(c) = CTX.get() { c.request_repaint() }
     popup(title, text, warn)
 }
 
 /// Says who it is: records the real writes for 20 seconds (needs admin).
 fn explain(gb: f64) {
-    let who = (sys::is_admin() && !CHANGING.swap(true, SeqCst)).then(|| { let r = ssd::check(20); CHANGING.store(false, SeqCst); r }).and_then(Result::ok)
-        .map(|r| r.top.iter().take(3).map(|w| format!("{} {:.0} GB/day", w.app, w.gb_day)).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty());
-    notify(&format!("Heavy SSD writing: about {gb:.0} GB a day"), &match who { Some(w) => format!("Busiest now: {w}. Normal while downloading, installing or recording."), None => "For 30 minutes already. If you are not downloading or recording, press Check SSD writes in the app to see who it is.".into() }, true);
+    let top = (sys::is_admin() && !CHANGING.swap(true, SeqCst)).then(|| { let r = ssd::check(20); CHANGING.store(false, SeqCst); r }).and_then(Result::ok).map(|r| r.top).unwrap_or_default();
+    let who = top.iter().take(3).map(|w| format!("{} {:.0} GB/day", w.app, w.gb_day)).collect::<Vec<_>>().join(", ");
+    let text = if who.is_empty() { "For 30 minutes already. If you are not downloading or recording, press Check SSD writes in the app to see who it is.".into() } else { format!("Busiest now: {who}. Open the app for the full breakdown.") };
+    let groups = top.into_iter().take(4).map(|w| Group { size: format!("{:.0} GB/day", w.gb_day), name: w.app, parts: w.parts }).collect();
+    notify_with(&format!("Heavy SSD writing: about {gb:.0} GB a day"), &text, true, groups);
 }
 
 /// 30 minutes in a row above 100 GB a day; true once per episode
@@ -189,7 +192,7 @@ mod tests {
     #[test]
     fn keeps_the_newest_notifications() {
         let mut v = vec![];
-        for i in 0..60 { remember(&mut v, Note { at: String::new(), title: i.to_string(), text: String::new(), warn: false, read: false }) }
+        for i in 0..60 { remember(&mut v, Note { at: String::new(), title: i.to_string(), text: String::new(), warn: false, read: false, groups: vec![] }) }
         assert_eq!((v.len(), v[0].title.as_str(), v[49].title.as_str()), (50, "59", "10"));
     }
     #[test]

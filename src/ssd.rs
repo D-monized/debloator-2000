@@ -1,6 +1,7 @@
 //! SSD guard: which files really reach the drives, whose they are, and blocking plain log files.
 use crate::{
     backup::{Outcome, Store},
+    breakdown::{self, Memory, Part},
     sys::{self, Res, text},
     tweaks::{Change, Drive, Info, re, read_drives, read_info},
 };
@@ -13,16 +14,18 @@ type Rules<T> = LazyLock<Vec<(regex::Regex, T)>>;
 
 static WRITERS: Rules<(&str, &str, Kind)> = LazyLock::new(|| [ // first match wins
     (r"^\(unnamed\)$", "Unknown (file closed too early to name)", "", System),
+    (r"\\(pagefile|swapfile)\.sys$", "Windows page file (memory overflow)", "Microsoft", System),
     (r"^[A-Z]:\\(\$|System Volume Information)", "Windows file system and restore points", "Microsoft", System),
     (r"\\Malwarebytes", "Malwarebytes", "Malwarebytes", Security), ("Kaspersky", "Kaspersky leftovers", "Kaspersky", Security), (r"\\Windows Defender", "Windows Defender", "Microsoft", Security),
     ("NVIDIA", "NVIDIA driver / NVIDIA App", "NVIDIA", App), (r"\\discord\\", "Discord", "Discord Inc.", App), (r"\\Microsoft\\Edge", "Microsoft Edge (and its extensions)", "Microsoft", App),
     (r"\\(\.claude|Claude[^\\]*|Temp\\claude)(\\|\.|$)", "Claude", "Anthropic", App), (r"\\\.codex\\", "Codex", "OpenAI", App), (r"\\(Adobe|CreativeCloud)", "Adobe", "Adobe Inc.", App),
     (r"\\Corsair", "iCUE", "Corsair", App), (r"\\Nexus\\", "HYTE Nexus", "HYTE", App), (r"\\Overwolf", "Overwolf", "Overwolf Ltd.", App), (r"\\(Riot Games|RiotClient)", "Riot Client", "Riot Games", App),
     (r"\\Steam(\\|$)", "Steam", "Valve", App), ("WhatsApp", "WhatsApp", "Meta", App), ("IObit", "IObit", "IObit", App), (r"\\Tailscale", "Tailscale", "Tailscale Inc.", App),
-    (r"^[A-Z]:\\(Windows|ProgramData\\(Microsoft|USO))|\\ntuser\.dat|\\AppData\\Local\\(Microsoft|Packages\\Microsoft)|pagefile|swapfile|hiberfil", "Windows", "Microsoft", System),
+    (r"^[A-Z]:\\(Windows|ProgramData\\(Microsoft|USO))|\\ntuser\.dat|\\AppData\\Local\\(Microsoft|Packages\\Microsoft)|hiberfil", "Windows", "Microsoft", System),
     (r"\\Temp(\\[^\\]+)?$", "Temporary files", "", App),
 ].iter().map(|r| (re(r.0), (r.1, r.2, r.3))).collect());
 static BUGS: Rules<&str> = LazyLock::new(|| [ // published reports, checked Dec 2026
+    (r"\\(pagefile|swapfile)\.sys$", "Your memory is so full that Windows moves data to the drive. Don't switch the page file off; free up memory instead (see the breakdown)."),
     (r"nvtopps\\.*(nvlog|\.db3)", "Known bug: NVIDIA drivers 621.14/621.24 rewrote this file nonstop. NVIDIA fixed it in 621.35/621.40; some users still see it."),
     (r"NVIDIA App\\.*\.log", "Reported Dec 2026: NVIDIA App keeps logging while idle. Uninstalling NVIDIA App stops it; the driver keeps working."),
     (r"\\\.codex\\logs_", "Known bug (June 2026): Codex wrote huge trace logs. Update Codex."),
@@ -98,10 +101,10 @@ fn record(seconds: u64) -> Res<HashMap<String, u64>> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level { Ok, Watch, High }
 #[derive(Clone, Debug)]
-pub struct Writer { pub app: String, pub co: String, pub kind: Kind, pub mb: f64, pub gb_day: f64, pub level: Level, pub file: String, pub note: Option<&'static str>, pub block: Option<String>, pub blocked: bool }
+pub struct Writer { pub app: String, pub co: String, pub kind: Kind, pub mb: f64, pub gb_day: f64, pub level: Level, pub file: String, pub note: Option<&'static str>, pub block: Option<String>, pub blocked: bool, pub parts: Vec<Part> }
 pub struct Report { pub mbps: f64, pub gb_day: f64, pub fact: Option<String>, pub drives: Vec<Drive>, pub top: Vec<Writer> }
 
-fn summarize(files: HashMap<String, u64>, seconds: u64) -> (f64, Vec<Writer>) {
+fn summarize(files: HashMap<String, u64>, seconds: u64, memory: &[Memory]) -> (f64, Vec<Writer>) {
     let day = |b: u64| b as f64 * 86400. / seconds as f64 / 1073741824.;
     let total = day(files.values().sum());
     let mut apps: HashMap<String, (String, Kind, Vec<(String, u64)>)> = HashMap::new();
@@ -113,7 +116,7 @@ fn summarize(files: HashMap<String, u64>, seconds: u64) -> (f64, Vec<Writer>) {
         // only offer a log that causes a real share of the app's writes
         let block = v.iter().find(|x| gb_day >= 1. && x.1 * 5 >= sum && blockable(&x.0)).map(|x| x.0.clone());
         Writer { app, co, kind, mb: sum as f64 / 1048576., gb_day, level: if gb_day >= 20. { Level::High } else if gb_day >= 5. { Level::Watch } else { Level::Ok },
-            note: BUGS.iter().find(|b| v.iter().any(|x| b.0.is_match(&x.0))).map(|b| b.1), blocked: block.as_deref().is_some_and(sys::is_locked), block, file: v.swap_remove(0).0 }
+            note: BUGS.iter().find(|b| v.iter().any(|x| b.0.is_match(&x.0))).map(|b| b.1), blocked: block.as_deref().is_some_and(sys::is_locked), block, parts: breakdown::parts(&v, seconds, memory), file: v.swap_remove(0).0 }
     }).collect();
     top.sort_by(|a, b| b.mb.total_cmp(&a.mb));
     (total, top)
@@ -133,7 +136,7 @@ pub fn driver_fact(raw: &str) -> Option<String> {
 pub fn check(seconds: u64) -> Res<Report> {
     let files = record(seconds)?; // first, so reading the PC's details does not count as writes
     let bytes: u64 = files.values().sum();
-    let (gb_day, top) = summarize(files, seconds);
+    let (gb_day, top) = summarize(files, seconds, &breakdown::memory().unwrap_or_default());
     let info = read_info()?;
     Ok(Report { mbps: bytes as f64 / seconds as f64 / 1048576., gb_day, fact: driver_fact(&info.nv), drives: read_drives().unwrap_or_default(), top })
 }
@@ -192,11 +195,23 @@ mod tests {
     }
     #[test]
     fn rates_are_per_day() {
-        let (t, v) = summarize(HashMap::from([(r"C:\ProgramData\Foo\a.db".into(), 60 << 20), (r"C:\ProgramData\Foo\b.db".into(), 1 << 20)]), 60);
+        let (t, v) = summarize(HashMap::from([(r"C:\ProgramData\Foo\a.db".into(), 60 << 20), (r"C:\ProgramData\Foo\b.db".into(), 1 << 20)]), 60, &[]);
         assert_eq!((v.len(), v[0].file.as_str(), v[0].level), (1, r"C:\ProgramData\Foo\a.db", Level::High));
         assert!((t - 61. * 1440. / 1024.).abs() < 0.01 && v[0].block.is_none());
     }
 
+    /// replays a saved recording: TRACE_CSV=path, 120 seconds
+    #[test]
+    #[ignore]
+    fn show_breakdown() {
+        let vol = sys::volumes();
+        let files = parse_trace(BufReader::new(fs::File::open(std::env::var("TRACE_CSV").unwrap()).unwrap())).into_iter()
+            .map(|(f, n)| (vol.iter().find_map(|(d, l)| f.strip_prefix(d.as_str()).map(|r| format!("{l}{r}"))).unwrap_or(f), n)).collect();
+        for w in summarize(files, 120, &breakdown::memory().unwrap()).1.iter().take(4) {
+            println!("{:?} {} {:.1} MB {:.0} GB/day", w.level, w.app, w.mb, w.gb_day);
+            for p in &w.parts { println!("    {} | {} | {:?}", p.name, p.size, p.fix) }
+        }
+    }
     /// needs admin: a known 40 MB must be measured, blocked for real, listed, and allowed again
     #[test]
     #[ignore]

@@ -54,6 +54,7 @@ Build it with [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools: `
 | `src/tweaks.rs` | What can be changed, and how to apply and undo it |
 | `src/backup.rs` | Backups, undo, restore, before/after |
 | `src/ssd.rs` | The SSD write check and log blocking |
+| `src/breakdown.rs` | Names the extension, website or kind of data behind the writes, and what helps |
 | `src/watch.rs` | Background problem check, every 30 minutes, and Start with Windows |
 | `src/update.rs` | Updates from GitHub Releases |
 | `src/ui.rs`, `src/tray.rs` | The window and the tray icon |

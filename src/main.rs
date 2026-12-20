@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Debloator 2000: finds and switches off Windows bloat, and shows what writes to your SSD.
 mod backup;
+mod breakdown;
 mod ssd;
 mod sys;
 mod tray;

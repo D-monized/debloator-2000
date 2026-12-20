@@ -177,6 +177,7 @@ const ADVICE: &[(&str, Verdict, &str)] = &[ // first match wins
     ("^app-", Verdict::Call, "Remove it only if you never use it. You may have to reinstall it from the Microsoft Store."),
     ("^nv-ssdlog$", Verdict::Keep, "Leave it unless the SSD check shows nvlog.nvlgstg writing a lot."),
     ("^nv-update-task$", Verdict::Call, "You would have to look for new drivers yourself."),
+    ("^ms-edge-sleep$", Verdict::Safe, "Frees memory, so Windows writes less of it to your SSD. Edge waits 2 hours by default."),
     ("^ms-widgets$", Verdict::Keep, "Windows blocks this one. Use Settings > Personalization > Taskbar > Widgets."),
 ];
 const KNOWN_STARTUP: &[(&str, &str, &str)] = &[ // entries whose program file is gone or has no useful details
@@ -243,6 +244,7 @@ pub fn all(info: &Info) -> Res<Vec<Tweak>> {
     l.add("ms-widgets", "Microsoft", false, "Turn off Widgets / news feed", "Taskbar weather + widgets board go away", MS, vec![reg(&format!("{pol}\\Dsh"), "AllowNewsAndInterests", 0)]); // Windows' UCPD driver denies this even to admins (26H2)
     l.add("ms-bing", "Microsoft", true, "No Bing web results in Start search", "Start search shows local results only", MS, vec![reg(&format!("{cv}\\Search"), "BingSearchEnabled", 0), reg(&format!("{upol}\\Windows\\Explorer"), "DisableSearchBoxSuggestions", 1)]);
     l.add("ms-edge-bg", "Microsoft", true, "Stop Edge preloading / running in background", "Edge opens a bit slower", MS, vec![reg(&format!("{pol}\\Edge"), "StartupBoostEnabled", 0), reg(&format!("{pol}\\Edge"), "BackgroundModeEnabled", 0)]);
+    l.add(crate::breakdown::SLEEP, "Microsoft", false, "Put unused Edge tabs to sleep after 15 minutes", "A sleeping tab wakes up when you click it; some pages may reload", MS, vec![reg(&format!("{pol}\\Edge"), "SleepingTabsEnabled", 1), reg(&format!("{pol}\\Edge"), "SleepingTabsTimeout", 900)]);
     l.add("ms-maps", "Microsoft", true, "Maps download service to manual", "None (starts when Maps needs it)", MS, vec![svc("MapsBroker", "Manual")]);
 
     for (pkg, rec, name, risk) in APPS.iter().filter(|a| info.apps.contains_key(a.0)) { // only offered when installed

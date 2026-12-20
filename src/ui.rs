@@ -1,6 +1,7 @@
 //! The window. All slow work runs on a worker thread and reports back through a channel.
 use crate::{
     backup::{self, Compare, LastBackup, OffItem, Outcome, Store},
+    breakdown::{Fix, Part},
     ssd::{self, Kind, Level, Report},
     sys::{self, Res},
     tray,
@@ -245,6 +246,16 @@ impl App {
         if self.data.as_ref().is_some_and(|d| d.last.is_some()) && button(ui, "Restore last backup", Look::Warn, idle) { self.ask = Some(Ask::Restore) }
         if button(ui, if self.data.is_some() { "Rescan" } else { "Scan my PC" }, if self.data.is_some() { Look::Plain } else { Look::Primary }, idle) { self.scan() }
     }
+    fn fix(&mut self, ctx: &egui::Context, f: Fix) {
+        match f {
+            Fix::CopyAddress(a) => { self.say(format!("Copied {a}. Paste it into your browser's address bar: there you can turn the extension off or remove it."), false); ctx.copy_text(a) }
+            Fix::Tweak(id) => {
+                if self.data.as_ref().is_some_and(|d| d.tweaks.iter().any(|t| t.id == id && t.status == Status::Done)) { return self.say("This is already on. You can undo it in the Turned off tab.", false) }
+                self.choose(vec![(id, true)]);
+                if self.data.is_none() { self.scan() } else { self.tab = Tab::Can; self.say("Selected in the Can apply tab. Press Back up + apply to switch it on.", false) }
+            }
+        }
+    }
     fn notes_panel(&mut self, ui: &mut Ui) {
         panel(ui, |ui| {
             let list = tray::notes();
@@ -264,12 +275,17 @@ impl App {
             });
             if list.is_empty() { ui.label(RichText::new("Nothing yet. Problems, heavy SSD writing and finished jobs show up here.").color(MUTED)); return }
             let w = widths(ui, &[0.18, 0.82]);
-            egui::ScrollArea::vertical().max_height(340.).show(ui, |ui| for n in &list {
+            let mut fix = None;
+            egui::ScrollArea::vertical().max_height(460.).show(ui, |ui| for (k, n) in list.iter().enumerate() {
                 row(ui, &w, |ui, i| if i == 0 { ui.label(mono(&when(&n.at), 12., if n.read { MUTED } else { CYAN })); } else {
                     ui.label(bold(&n.title, 14.).color(if n.warn { AMBER } else { TEXT }));
                     ui.label(RichText::new(&n.text).color(SOFT));
+                    if !n.groups.is_empty() { drop_down(ui, ("note", list.len() - k), "Full breakdown and fixes", false, |ui| for g in &n.groups {
+                        drop_down(ui, &g.name, &format!("{} · {}", g.name, g.size), true, |ui| fix = parts_table(ui, &g.parts).or(fix.take()));
+                    }); }
                 });
             });
+            if let Some(f) = fix { self.fix(ui.ctx(), f) }
         });
     }
     fn health(&mut self, ui: &mut Ui) {
@@ -323,7 +339,7 @@ impl App {
             if let Some(f) = &r.fact { note(ui, "FACT", CYAN, f) }
             let w = widths(ui, &[0.10, 0.52, 0.11, 0.11, 0.16]);
             heads(ui, &w, &["LEVEL", "APP AND BUSIEST FILE", "MB", "GB/DAY", "BLOCK"]);
-            let (mut ask, idle) = (None, !self.busy);
+            let (mut ask, mut fix, idle) = (None, None, !self.busy);
             for x in r.top.iter().take(12) {
                 row(ui, &w, |ui, i| match i {
                     0 => { let (t, c) = match x.level { Level::High => ("HIGH", AMBER), Level::Watch => ("WATCH", TEXT), Level::Ok => ("OK", CYAN) }; chip(ui, t, c) }
@@ -339,8 +355,10 @@ impl App {
                         (_, k) => { ui.label(small(match k { Kind::System => "Windows", Kind::Security => "Security: keep", Kind::App => "No safe log to block" })); }
                     },
                 });
+                if !x.parts.is_empty() { drop_down(ui, ("ssd", &x.app), &format!("Breakdown and fixes: {}", x.app), false, |ui| fix = parts_table(ui, &x.parts).or(fix.take())); }
             }
             if ask.is_some() { self.ask = ask }
+            if let Some(f) = fix { self.fix(ui.ctx(), f) }
         });
     }
     fn compare_panel(&mut self, ui: &mut Ui) {
@@ -365,7 +383,7 @@ impl App {
                 });
             }
             let ok = c.changed.iter().filter(|x| x.1).count();
-            egui::CollapsingHeader::new(format!("What changed: {} changes, {ok} took effect", c.changed.len())).show(ui, |ui| for (t, ok) in &c.changed { ui.label(RichText::new(format!("{} {t}", if *ok { "✔" } else { "✖" })).color(if *ok { SOFT } else { AMBER })); });
+            drop_down(ui, "changed", &format!("What changed: {} changes, {ok} took effect", c.changed.len()), false, |ui| for (t, ok) in &c.changed { ui.label(RichText::new(format!("{} {t}", if *ok { "✔" } else { "✖" })).color(if *ok { SOFT } else { AMBER })); });
             ui.label(small("Disk writes and CPU are a 15 s sample: close heavy apps for a fair compare."));
         });
     }
@@ -575,6 +593,27 @@ fn row(ui: &mut Ui, w: &[f32], f: impl FnMut(&mut Ui, usize)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
     ui.painter().rect_filled(r, 0, LINE);
     cells(ui, w, f);
+}
+/// egui's own CollapsingHeader ignores screen readers, so this is a plain button
+fn drop_down(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, label: &str, start_open: bool, f: impl FnOnce(&mut Ui)) {
+    let id = ui.make_persistent_id(id);
+    let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(start_open);
+    if ui.add(egui::Button::new(RichText::new(format!("{} {label}", if open { "▼" } else { "▶" })).color(CYAN)).frame(false)).clicked() { open = !open; ui.data_mut(|d| d.insert_temp(id, open)); }
+    if open { ui.indent(id, f); }
+}
+fn parts_table(ui: &mut Ui, parts: &[Part]) -> Option<Fix> {
+    let mut fix = None;
+    let w = widths(ui, &[0.34, 0.20, 0.28, 0.18]);
+    heads(ui, &w, &["WHAT", "HOW MUCH", "WHAT HELPS", "FIX"]);
+    for p in parts {
+        row(ui, &w, |ui, i| match i {
+            0 => { ui.label(RichText::new(&p.name).color(TEXT)); }
+            1 => { ui.label(mono(&p.size, 12., TEXT)); }
+            2 => { ui.label(RichText::new(&p.tip).color(SOFT).size(13.)); }
+            _ => if let Some(f) = &p.fix && button(ui, match f { Fix::CopyAddress(_) => "Copy its page", Fix::Tweak(_) => "Sleep tabs" }, Look::Plain, true) { fix = Some(f.clone()) },
+        });
+    }
+    fix
 }
 fn logo(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
