@@ -14,13 +14,14 @@
   .\PcFix.ps1 -Block ssd-1a2b3c4d               # stop writes to a log file the check found; undo with -Undo ssd-1a2b3c4d
   .\PcFix.ps1 -Undo ms-copilot,start-discord      # put single changes back, from the newest backup that holds them
   .\PcFix.ps1 -Compare                          # before/after of the last apply: boot time, writes, CPU, RAM, startup apps (changes nothing)
+  .\PcFix.ps1 -CheckUpdate                      # is there a newer version on GitHub? -Update installs it
   -Json makes any mode print one '@@JSON@@{...}' line for PcFixHud; -Only a,b applies exactly those ids
 #>
 [CmdletBinding()]
 param(
   [switch]$Apply, [switch]$Pick, [string[]]$Skip = @(), [string[]]$Include = @(),
   [switch]$DryRun, [switch]$Restore, [string]$BackupPath, [switch]$SelfTest, [string]$Caller,
-  [switch]$Writes, [int]$Seconds = 60, [switch]$Json, [string[]]$Only = @(), [switch]$Compare, [string[]]$Undo = @(), [switch]$TurnedOff, [string[]]$Block = @()
+  [switch]$Writes, [int]$Seconds = 60, [switch]$Json, [string[]]$Only = @(), [switch]$Compare, [string[]]$Undo = @(), [switch]$TurnedOff, [string[]]$Block = @(), [switch]$CheckUpdate, [switch]$Update
 )
 $ErrorActionPreference = 'Stop'
 $Skip = @($Skip -split ',' | ? { $_ }); $Include = @($Include -split ',' | ? { $_ }); $Only = @($Only -split ',' | ? { $_ }); $Undo = @($Undo -split ',' | ? { $_ }); $Block = @($Block -split ',' | ? { $_ })  # -File passes "a,b" as one string
@@ -140,7 +141,51 @@ function Get-Applied {
   }
   $map
 }
-function Out-Json($o) { Write-Output ('@@JSON@@' + (ConvertTo-Json -InputObject $o -Depth 8 -Compress)) }  # one marked line; the HUD ignores everything else
+# one marked line; the HUD ignores everything else. PS 5.1 writes a missing value as {}, which the HUD would take for a real object: make it null.
+function Out-Json($o) { Write-Output ('@@JSON@@' + ((ConvertTo-Json -InputObject $o -Depth 8 -Compress) -replace '(?<!\\)":\{\}', '":null')) }
+
+# ---------- live update: your files against the newest version on GitHub ----------
+$UpdateApi = 'https://api.github.com/repos/D-monized/debloator-2000'
+$UpdateRaw = 'https://raw.githubusercontent.com/D-monized/debloator-2000'
+function Get-BlobSha([byte[]]$b, [bool]$isText) {  # the same fingerprint git uses, so a damaged or incomplete download is always caught
+  if ($isText) { $l = [Text.Encoding]::GetEncoding(28591); $b = $l.GetBytes($l.GetString($b).Replace("`r`n", "`n")) }
+  $head = [Text.Encoding]::ASCII.GetBytes("blob $($b.Length)`0"); $sha = [Security.Cryptography.SHA1]::Create()
+  ([BitConverter]::ToString($sha.ComputeHash([byte[]]($head + $b))) -replace '-').ToLower()
+}
+function Test-TextFile([string]$name) { $name -notmatch '\.(ico|png)$' }
+function Get-Update {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $h = @{ 'User-Agent' = 'Debloator-2000' }
+  try {
+    $c = Invoke-RestMethod "$UpdateApi/commits/main" -Headers $h -TimeoutSec 15
+    $tree = Invoke-RestMethod "$UpdateApi/git/trees/$($c.sha)" -Headers $h -TimeoutSec 15
+  } catch { throw "Could not reach GitHub to check for updates. $($_.Exception.Message)" }
+  $files = @($tree.tree | ? { $_.type -eq 'blob' -and $_.path -match '^[A-Za-z0-9][\w .-]*\.(ps1|html|cmd|ico|png)$' })  # app files in the top folder only
+  if (@($files | ? { $_.path -in 'PcFix.ps1', 'PcFixHud.ps1', 'hud.html' }).Count -ne 3) { throw 'The version on GitHub is incomplete. Nothing was changed.' }
+  $changed = @($files | ? { $p = Join-Path $PSScriptRoot $_.path; -not (Test-Path -LiteralPath $p) -or (Get-BlobSha ([IO.File]::ReadAllBytes($p)) (Test-TextFile $_.path)) -ne $_.sha })
+  @{ sha = $c.sha; message = ($c.commit.message -split "`n")[0].Trim(); date = "$($c.commit.committer.date)"; files = $files; changed = $changed; dev = (Test-Path (Join-Path $PSScriptRoot '.git')) }
+}
+function Install-Update($u) {  # download everything, check it, and only then replace files; the old ones are kept in previous-version
+  $new = Join-Path $PSScriptRoot 'update-new'; $old = Join-Path $PSScriptRoot 'previous-version'
+  Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item $new -ItemType Directory)
+  try {
+    $web = New-Object Net.WebClient
+    foreach ($f in $u.files) {
+      $web.Headers['User-Agent'] = 'Debloator-2000'
+      $b = $web.DownloadData("$UpdateRaw/$($u.sha)/$([Uri]::EscapeDataString($f.path))")
+      if ((Get-BlobSha $b $false) -ne $f.sha) { throw "$($f.path) did not download correctly." }
+      if ($f.path -like '*.cmd') { $l = [Text.Encoding]::GetEncoding(28591); $b = $l.GetBytes(($l.GetString($b) -replace "`r?`n", "`r`n")) }
+      [IO.File]::WriteAllBytes((Join-Path $new $f.path), $b)
+    }
+    foreach ($f in (Get-ChildItem $new -Filter *.ps1)) { $e = $null; [void][Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e); if (@($e).Count) { throw "$($f.Name) has errors." } }
+    $t = & powershell -NoProfile -ExecutionPolicy Bypass -File "$new\PcFix.ps1" -SelfTest 2>&1 | % { "$_" }
+    if ($LASTEXITCODE -or -not ($t -match 'Self-test passed')) { throw 'The new version failed its own self-test.' }
+    Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item $old -ItemType Directory)
+    foreach ($f in $u.files) { $p = Join-Path $PSScriptRoot $f.path; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p $old } }
+    try { foreach ($f in $u.files) { Copy-Item -LiteralPath (Join-Path $new $f.path) $PSScriptRoot -Force } }
+    catch { $m = $_.Exception.Message; Get-ChildItem $old -File | Copy-Item -Destination $PSScriptRoot -Force; throw "Could not replace the files, so the old version was put back. $m" }
+  } finally { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 # ---------- what Debloator 2000 knows about ----------
 # Real app name + company. Store apps: fixed list (a removed app can't be asked). Startup: read from the program file.
@@ -265,6 +310,7 @@ function Get-Tweaks {
   }
   # shortcut: Startup *folder* shortcuts and the SYSTEM account's Run key are not managed; use Task Manager > Startup apps for those.
 
+  if (-not (Test-Path $nv)) { $list = @($list | ? { $_.Cat -ne 'NVIDIA' }) }  # no NVIDIA software on this PC
   foreach ($t in $list) {
     if (-not $t.Co) { $t.Co = $(if ($t.Cat -eq 'NVIDIA') { 'NVIDIA Corporation' } else { 'Microsoft Corporation' }); $t.App = $(if ($t.Cat -eq 'NVIDIA') { 'NVIDIA drivers / NVIDIA App' } else { 'Windows' }) }
     if ($t.Cat -eq 'Apps') { $t.Status = 'To do'; [pscustomobject]$t; continue }  # only installed apps are listed, so none is removed yet
@@ -392,6 +438,11 @@ if ($SelfTest) {
     & $mk '2999-01-01_000000' 7; if (@((Get-Applied)['x'].entries)[0].State.Value -ne 7) { throw 'a change applied again after undo is missing' }
     'x' | Set-Content "$BackupRoot\2999-01-01_000000\restored.txt"; if ((Get-Applied)['x'] -or (Get-LastBackup).Name -ne '2001-01-02_000000') { throw 'a restored backup is still in use' }
   } finally { Remove-Item $BackupRoot -Recurse -Force -ErrorAction SilentlyContinue; $BackupRoot, $SsdRoot = $keep }
+  # a missing value must reach the HUD as null, never as an empty object
+  $j = Out-Json @{ gone = $(if ($false) { 1 }); rows = @([pscustomobject]@{ note = $(if ($false) { 1 }) }); s = '":{}' }
+  $o = $j.Substring(8) | ConvertFrom-Json; if ($null -ne $o.gone -or $null -ne $o.rows[0].note -or $o.s -ne '":{}') { throw "missing values are not null: $j" }
+  $hi = [Text.Encoding]::ASCII.GetBytes("hello`n"); $win = [Text.Encoding]::ASCII.GetBytes("hello`r`n")
+  if ((Get-BlobSha $hi $false) -ne 'ce013625030ba8dba906f756967f9e9ca394464a' -or (Get-BlobSha $win $true) -ne (Get-BlobSha $hi $false) -or (Get-BlobSha $win $false) -eq (Get-BlobSha $hi $false)) { throw 'update fingerprints are wrong' }
   # SSD guard: lock really stops writes and undo really allows them again
   $f = Join-Path $env:TEMP 'pcfix-selftest.log'; 'x' | Set-Content $f; $c = @{ T = 'Lock'; Path = $f }; $s = Get-State $c; Set-Change $c
   if (-not (Test-Done $c (Get-State $c))) { throw 'lock not detected' }
@@ -408,6 +459,19 @@ if ($SelfTest) {
   $t = Read-Trace (New-Object IO.StringReader (@("  FileIo, FileCreate,$h $o, `"\old`"", "  DiskIo,  Write,$h 0, 0x1, 10, 1, 9, $o, 0x2, 1, 5", "  FileIo, FileDelete,$h $o, `"\old`"", "  FileIo, FileCreate,$h $o, `"\new`"", "  DiskIo,  Write,$h 0, 0x1, 700, 1, 9, $o, 0x2, 1, 5", "  FileIo, FileRundown,$h $o, `"\new`"") -join "`n"))
   if ($t['\old'] -ne 10 -or $t['\new'] -ne 700) { throw 'writes were credited to the wrong file' }
   Write-Host 'Self-test passed.' -ForegroundColor Green
+  return
+}
+
+if ($CheckUpdate -or $Update) {
+  try {
+    $u = Get-Update; $n = $u.changed.Count
+    $res = @{ available = ($n -gt 0 -and -not $u.dev); dev = $u.dev; message = $u.message; date = $u.date; version = $u.sha.Substring(0, 7); updated = $false }
+    if ($Update -and $n) {
+      if ($u.dev) { throw 'This is the folder the app is built in, so it is not replaced from GitHub.' }
+      Install-Update $u; $res.updated = $true; $res.available = $false
+    }
+  } catch { if ($Json) { Out-Json @{ error = $_.Exception.Message }; return }; throw }
+  if ($Json) { Out-Json $res } elseif ($res.updated) { Write-Host "Updated to $($res.version): $($res.message)" -ForegroundColor Green } elseif ($res.available) { Write-Host "New version $($res.version): $($res.message). Run with -Update to install it." } else { Write-Host 'You have the newest version.' }
   return
 }
 
@@ -599,7 +663,8 @@ if ($Json -and -not $Apply) {
   $last = Get-LastBackup
   Out-Json @{
     admin = $isAdmin; notes = @(Get-Notes)
-    gpu = (Get-CimInstance Win32_VideoController | Select -First 1).Name; os = (Get-CimInstance Win32_OperatingSystem).Caption
+    gpu = (Get-CimInstance Win32_VideoController | Sort { $_.Name -notmatch 'NVIDIA|GeForce|AMD|Radeon|Intel' } | Select -First 1).Name;  # real graphics card before virtual displays
+    os = (Get-CimInstance Win32_OperatingSystem).Caption
     drives = @(Get-PhysicalDisk | % { @{ name = $_.FriendlyName; type = "$($_.MediaType)"; health = "$($_.HealthStatus)" } })
     lastBackup = $(if ($last) { @{ name = $last.Name; path = $last.FullName; changes = @(Read-Backup "$($last.FullName)\state.json").Count } })
     tweaks = @($tweaks | % { @{ id = $_.Id; cat = $_.Cat; rec = [bool]$_.Rec; what = $_.What; app = $_.App; co = $_.Co; risk = $_.Risk; status = $_.Status; advice = (Get-Advice $_) } })
