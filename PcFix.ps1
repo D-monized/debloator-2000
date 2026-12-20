@@ -182,8 +182,14 @@ function Install-Update($u) {  # download everything, check it, and only then re
     if ($LASTEXITCODE -or -not ($t -match 'Self-test passed')) { throw 'The new version failed its own self-test.' }
     Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item $old -ItemType Directory)
     foreach ($f in $u.files) { $p = Join-Path $PSScriptRoot $f.path; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p $old } }
-    try { foreach ($f in $u.files) { Copy-Item -LiteralPath (Join-Path $new $f.path) $PSScriptRoot -Force } }
-    catch { $m = $_.Exception.Message; Get-ChildItem $old -File | Copy-Item -Destination $PSScriptRoot -Force; throw "Could not replace the files, so the old version was put back. $m" }
+    $done = @()
+    try { foreach ($f in $u.files) { Copy-Item -LiteralPath (Join-Path $new $f.path) $PSScriptRoot -Force; $done += $f.path } }
+    catch {  # put back exactly the files that were replaced; the one that failed was never changed
+      $m = $_.Exception.Message; $stuck = @()
+      foreach ($n in $done) { $o = Join-Path $old $n; try { if (Test-Path -LiteralPath $o) { Copy-Item -LiteralPath $o $PSScriptRoot -Force } else { Remove-Item -LiteralPath (Join-Path $PSScriptRoot $n) -Force } } catch { $stuck += $n } }
+      if ($stuck) { throw "The update stopped halfway and these files could not be put back: $($stuck -join ', '). Copy them from the previous-version folder. $m" }
+      throw "The update could not replace a file, so the old version was put back. $m"
+    }
   } finally { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
