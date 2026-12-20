@@ -6,7 +6,17 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
-### 2026-12-20
+### v2.0.0 (2026-12-20)
+
+- Now a real Windows program: one file, no scripts or browser window. Scans take seconds.
+- **Updates from inside the app**: it looks for a new version when it opens and installs it after you confirm.
+- **Notification bell** with a saved list, and Windows pop-ups you can switch off.
+- **PC Health** looks for problems every 30 minutes: failing or full drives, crashes, antivirus off, settings that came back.
+- **SSD Guard breakdown**: names the browser extension, website or memory use behind the writes, with fixes.
+- New change: put unused Edge tabs to sleep after 15 minutes, which frees memory.
+- Backups made by the older version still work.
+
+### v1 (2026-12-20)
 
 - Fixed the error "Cannot read properties of undefined" on PCs without a backup yet.
 - Fixed broken notes and Block buttons in SSD Guard.
@@ -19,9 +29,11 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 - Fixed Undo saying a removed app was back when it was not.
 - Fixed scans failing after an unfinished backup.
 
-## Run
+## Download
 
-Double-click `Debloator 2000.cmd` and approve the admin prompt. The window opens and an icon stays in the tray.
+**[Download Debloator-2000.exe](https://github.com/D-monized/debloator-2000/releases/latest/download/Debloator-2000.exe)**, put it in a folder where it can stay, open it and approve the admin prompt. The window opens and an icon stays in the tray.
+
+The program is not signed, so Windows may say "Windows protected your PC". Choose **More info > Run anyway** only if you downloaded it from this page.
 
 - **Scan my PC** lists what can be changed, with advice. Nothing changes until you press **Back up + apply** and confirm.
 - **Check SSD writes** records real disk writes for 60 seconds, per file. It can block plain log files, never databases, Windows or security software.
@@ -31,23 +43,13 @@ Backups are in `Documents\PcFix-Backups` and `Documents\PcFix-SsdGuard`.
 
 ## Update
 
-Press **Check for updates** (or **Update now** when it lights up). Every file is checked after downloading, the new version must pass its own test, and the old one is kept in `previous-version`. Copies from before this button existed need one manual download: **Code > Download ZIP**.
+The button changes to **Update now** when there is a new version. The download must match GitHub's fingerprint and pass its own check before it replaces the old program; the app then restarts by itself.
 
-## Files
+If you still use the older script version, download the program once. It finds your existing backups.
 
-| File | What it does |
-|---|---|
-| `PcFix.ps1` | All checks and changes. Also works from the command line: `Get-Help .\PcFix.ps1 -Examples` |
-| `PcFixHud.ps1` | Local web server (127.0.0.1 only) and tray icon |
-| `hud.html` | The window |
+## Build it yourself
 
-Test: `powershell -ExecutionPolicy Bypass -File PcFix.ps1 -SelfTest`
-
-## Rust version
-
-A native program with [egui](https://github.com/emilk/egui) instead of the scripts and the web page. Same checks, same backups: each version can undo what the other one changed.
-
-Build it with [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools: `cargo build --release`. The program is `target\release\debloator-2000.exe`. If the build fails in a deeply nested folder, move the project to a shorter path.
+With [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools: `cargo build --release`. The program is `target\release\debloator-2000.exe`. If the build fails in a deeply nested folder, move the project to a shorter path.
 
 | File | What it does |
 |---|---|
@@ -62,8 +64,22 @@ Build it with [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools: `
 
 Test: `cargo test`. Tests that really change Windows need an admin terminal: `cargo test admin_ -- --ignored --test-threads=1`
 
+Make a release: raise the version in `Cargo.toml`, add an entry under Updates, push, then run `tools\release.ps1 -Publish`.
+
+## Older script version
+
+`Debloator 2000.cmd` starts the first version (PowerShell and a web page). It keeps working, but new features go into the program.
+
+| File | What it does |
+|---|---|
+| `PcFix.ps1` | All checks and changes. Also works from the command line: `Get-Help .\PcFix.ps1 -Examples` |
+| `PcFixHud.ps1` | Local web server (127.0.0.1 only) and tray icon |
+| `hud.html` | The window |
+
+Test: `powershell -ExecutionPolicy Bypass -File PcFix.ps1 -SelfTest`
+
 ## Limits
 
 - Needs Windows 11 with Windows PowerShell 5.1 and an administrator account.
-- The disk counters use English names, so Before/After and the write warning may not work on other Windows languages.
+- Tested on one Windows 11 PC in English. Other Windows languages are untested.
 - The Repo Guard panel needs a separate `repo-guard.ps1` in `%USERPROFILE%\.claude\hooks`.

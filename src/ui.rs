@@ -530,9 +530,7 @@ impl eframe::App for App {
 
 fn relaunch() -> Res<()> {
     let exe = std::env::current_exe().map_err(sys::text)?;
-    let mut c = std::process::Command::new(exe);
-    if sys::is_admin() { c.args(["--caller", &std::env::var("USERNAME").unwrap_or_default()]); } // already admin, so no second prompt
-    c.spawn().map(drop).map_err(sys::text)
+    std::process::Command::new(exe).args(std::env::args().skip(1)).spawn().map(drop).map_err(sys::text) // starts as admin too, so no second prompt
 }
 fn repo_check(guard: &std::path::Path, dir: &str) -> Res<Vec<String>> {
     if !std::path::Path::new(dir).is_dir() { return Err("That folder was not found.".into()) }

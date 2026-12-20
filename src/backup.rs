@@ -236,6 +236,12 @@ pub mod tests {
     }
 
     #[test]
+    fn a_new_pc_without_backups_works() {
+        let t = Temp::new("fresh"); let s = &t.0;
+        assert!(s.last().is_none() && s.applied().unwrap().is_empty() && s.off_list(&[]).unwrap().is_empty());
+        assert!(s.restore().is_err() && s.compare().is_err() && s.undo(&["x".into()]).unwrap()[0].error.is_some());
+    }
+    #[test]
     fn damaged_backup_does_not_hide_the_others() {
         let t = Temp::new("damaged"); let s = &t.0;
         put(s, "2001-01-01_000000", Some(5)); put(s, "2001-01-02_000000", None);
