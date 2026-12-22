@@ -6,6 +6,11 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
+### v2.0.6 (2026-12-22)
+
+- Clicking a Windows pop-up, like the one for a new version, now opens the app. It used to do nothing.
+- Since v2.0.5, update notices list what changed, and crash and SSD warnings show the real numbers.
+
 ### v2.0.5 (2026-12-22)
 
 - Update notices now list what changed, in the notification and before you install. After an update, a "What's new" note shows it once more.

@@ -142,7 +142,7 @@ unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             tick(h)
         }
         WM_TRAY => match l as u32 & 0xffff {
-            WM_LBUTTONUP => show(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(), // the icon, or a pop-up
             WM_RBUTTONUP => unsafe {
                 let m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, 1, wide("Open Debloator 2000").as_ptr());
