@@ -1,5 +1,5 @@
 //! Tray icon on its own thread: reopen, quit, and the background SSD warning. Works while the window is hidden.
-use crate::{backup::{Store, read_json, write_json}, breakdown::{Group, amount}, ssd, sys::{self, Counters, DISK_WRITES, wide}};
+use crate::{backup::{Store, read_json, write_json}, breakdown::{Group, amount}, ssd, sys::{self, Counters, DISK_WRITES, wide}, tweaks::re};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -75,7 +75,20 @@ pub struct Note { pub at: String, pub title: String, pub text: String, #[serde(d
 static NOTES: Mutex<Vec<Note>> = Mutex::new(vec![]); // newest first
 fn notes_file() -> std::path::PathBuf { Store::user().main.join("notifications.json") }
 fn lock() -> std::sync::MutexGuard<'static, Vec<Note>> { NOTES.lock().unwrap_or_else(|e| e.into_inner()) }
-pub fn load_notes() { *lock() = read_json(&notes_file()).unwrap_or_default() }
+pub fn load_notes() { *lock() = tidy(read_json(&notes_file()).unwrap_or_default()) }
+/// Drops old "new version" notes (the app checks again when it opens). Versions before 2.0.3 turned 10 minutes (title) and 20 seconds (the rest) into "GB a day": shows what was measured.
+fn tidy(mut v: Vec<Note>) -> Vec<Note> {
+    let (title, part, rate) = (re(r"about (\d+) GB a day"), re(r"([\d.]+ MB) · [\d.]+ GB/day"), re(r"(\d+) GB/day"));
+    let of_day = |c: &regex::Captures, share: f64| amount(c[1].parse::<f64>().unwrap_or(0.) * 1073741824. / share);
+    let short = |s: &str| rate.replace_all(&part.replace_all(s, "$1 in 20 s"), |c: &regex::Captures| format!("{} in 20 s", of_day(c, 4320.))).into_owned();
+    v.retain(|n| ![&n.title, &n.text].iter().any(|s| s.starts_with("New version available")));
+    for n in v.iter_mut().filter(|n| title.is_match(&n.title)) {
+        n.title = title.replace(&n.title, |c: &regex::Captures| format!("about {} in 10 minutes", of_day(c, 144.))).into_owned();
+        n.text = short(&n.text);
+        for g in &mut n.groups { g.size = short(&g.size); for p in &mut g.parts { p.size = short(&p.size) } }
+    }
+    v
+}
 pub fn notes() -> Vec<Note> { lock().clone() }
 pub fn unread() -> usize { lock().iter().filter(|n| !n.read).count() }
 /// marks everything as read, or empties the list
@@ -188,6 +201,16 @@ mod tests {
         let gb = 1073741824.;
         let v: Vec<_> = [1., 1., 0., 1., 1., 1., 1., 1., 2., 1.].iter().map(|n| heavy(&mut hot, n * gb / 600.).map(|b| (b / gb).round())).collect();
         assert_eq!(v, [None, None, None, None, None, None, None, None, Some(7.), None]);
+    }
+    #[test]
+    fn old_notes_show_what_was_measured() {
+        let n = |title: &str, text: &str| Note { at: String::new(), title: title.into(), text: text.into(), warn: true, read: false, groups: vec![] };
+        let mut old = n("Heavy SSD writing: about 521 GB a day", "Busiest now: Edge 80 GB/day, Claude 50 GB/day.");
+        old.groups = vec![Group { name: "Edge".into(), size: "80 GB/day".into(), parts: vec![crate::breakdown::Part { name: "x".into(), size: "18.6 MB · 78.5 GB/day".into(), tip: String::new(), fix: None }] }];
+        let v = tidy(vec![old, n("Debloator 2000", "New version available: v2.0.0."), n("New version available: v2.0.0", ""), n("a.exe keeps crashing", "")]);
+        assert_eq!((v.len(), v[0].title.as_str(), v[0].text.as_str()), (2, "Heavy SSD writing: about 3.6 GB in 10 minutes", "Busiest now: Edge 19.0 MB in 20 s, Claude 11.9 MB in 20 s."));
+        assert_eq!((v[0].groups[0].size.as_str(), v[0].groups[0].parts[0].size.as_str()), ("19.0 MB in 20 s", "18.6 MB in 20 s"));
+        assert_eq!(tidy(v.clone()), v);
     }
     #[test]
     fn keeps_the_newest_notifications() {

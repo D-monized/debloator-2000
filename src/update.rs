@@ -7,13 +7,30 @@ const API: &str = "https://api.github.com/repos/D-monized/debloator-2000/release
 const ASSET: &str = "Debloator-2000.exe";
 
 #[derive(Deserialize, Clone, Debug)]
-struct Release { tag_name: String, #[serde(default)] name: Option<String>, assets: Vec<Asset> }
+struct Release { tag_name: String, #[serde(default)] name: Option<String>, #[serde(default)] body: Option<String>, assets: Vec<Asset> }
 #[derive(Deserialize, Clone, Debug)]
 struct Asset { name: String, browser_download_url: String, #[serde(default)] digest: Option<String> }
 #[derive(Clone, Debug)]
-pub struct Update { pub version: String, pub title: String, url: String, sha256: String }
+pub struct Update { pub version: String, pub title: String, pub notes: Vec<String>, url: String, sha256: String }
 
 fn version(s: &str) -> Option<Vec<u32>> { let v: Vec<u32> = s.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?; (v.len() == 3).then_some(v) }
+
+fn bullets(md: &str) -> Vec<String> { md.lines().filter_map(|l| l.strip_prefix("- ")).map(|l| l.replace("**", "").trim().to_string()).collect() }
+pub fn list(notes: &[String]) -> String { notes.iter().map(|n| format!("• {n}")).collect::<Vec<_>>().join("\n") }
+impl Update {
+    pub fn news(&self) -> (String, String) {
+        let changed = if self.notes.is_empty() { String::new() } else { format!("\nWhat's changed:\n{}", list(&self.notes)) };
+        (format!("New version available: {}", self.title), format!("Open Debloator 2000 and press Update now to install it.{changed}"))
+    }
+}
+/// The README entries added since version `seen`; only the newest one if that is not known.
+fn since(readme: &str, seen: Option<&str>) -> Vec<String> {
+    let seen = seen.and_then(version);
+    readme.split("\n### ").skip(1).enumerate()
+        .take_while(|(i, e)| *i == 0 || seen.as_ref().is_some_and(|s| e.split_whitespace().next().and_then(version).is_some_and(|v| v > *s)))
+        .flat_map(|(_, e)| bullets(e)).collect()
+}
+pub fn whats_new(seen: Option<&str>) -> Vec<String> { since(include_str!("../README.md"), seen) }
 
 fn newer(json: &str, mine: &str) -> Res<Option<Update>> {
     let r: Release = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer: {e}"))?;
@@ -21,7 +38,7 @@ fn newer(json: &str, mine: &str) -> Res<Option<Update>> {
     let a = r.assets.into_iter().find(|a| a.name == ASSET).ok_or("The new version on GitHub has no program file yet.")?;
     let sha = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).filter(|h| h.len() == 64).ok_or("The new version on GitHub has no fingerprint, so it cannot be checked.")?;
     if !a.browser_download_url.starts_with("https://github.com/D-monized/debloator-2000/") { return Err("The new version points to an unexpected address.".into()) }
-    Ok(Some(Update { title: r.name.filter(|n| !n.is_empty()).unwrap_or_else(|| r.tag_name.clone()), version: r.tag_name, sha256: sha.to_lowercase(), url: a.browser_download_url }))
+    Ok(Some(Update { notes: bullets(r.body.as_deref().unwrap_or("")), title: r.name.filter(|n| !n.is_empty()).unwrap_or_else(|| r.tag_name.clone()), version: r.tag_name, sha256: sha.to_lowercase(), url: a.browser_download_url }))
 }
 
 pub fn check() -> Res<Option<Update>> {
@@ -67,6 +84,16 @@ mod tests {
         assert!(newer(&json("v3.0.0", "null", URL), "2.9.0").is_err());
         assert!(newer(&json("v3.0.0", &good, "https://evil.example/x.exe"), "2.9.0").is_err());
         assert!(newer(r#"{"tag_name":"v3.0.0","assets":[]}"#, "2.9.0").is_err());
+    }
+    #[test]
+    fn shows_what_changed() {
+        let j = json("v2.1.0", &format!("\"sha256:{}\"", "a".repeat(64)), URL).replacen('{', r#"{"body":"- One **bold** fix\r\n- Two\r\n","#, 1);
+        let u = newer(&j, "2.0.0").unwrap().unwrap();
+        assert_eq!(u.notes, ["One bold fix", "Two"]);
+        assert!(u.news().1.ends_with("What's changed:\n• One bold fix\n• Two"));
+        let md = "# x\n\n### v2.0.2 (d)\n\n- c\n\n### v2.0.1 (d)\n\n- b\n\n### v2.0.0 (d)\n\n- a\n\n### v1 (d)\n\n- old\n\n## Download\n\n- no\n";
+        assert_eq!((since(md, Some("2.0.0")), since(md, None)), (vec!["c".to_string(), "b".into()], vec!["c".to_string()]));
+        assert!(!whats_new(None).is_empty() && include_str!("../README.md").contains(concat!("### v", env!("CARGO_PKG_VERSION"), " (")), "README needs an entry for this version");
     }
     #[test]
     fn a_failed_swap_puts_the_old_program_back() {

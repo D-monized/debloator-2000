@@ -61,9 +61,12 @@ fn system_events(xml: &str) -> Vec<Issue> {
     v
 }
 fn app_crashes(xml: &str) -> Vec<Issue> {
-    let mut n = BTreeMap::<&str, u32>::new();
-    for e in xml.split("</Event>") { if let Some(a) = attr(e, "<Data Name='AppName'>").or_else(|| attr(e, "<EventData><Data>")).filter(|a| !a.is_empty()) { *n.entry(a).or_default() += 1 } }
-    n.into_iter().filter(|x| x.1 >= 3).map(|(a, c)| issue(format!("crash:{a}"), format!("{a} keeps crashing ({c} times in the last 24 hours)"), "Update or reinstall that program.")).collect()
+    let mut n = BTreeMap::<&str, BTreeSet<String>>::new(); // Windows can log one crash twice, so count processes, not events
+    for (i, e) in xml.split("</Event>").enumerate() { if let Some(a) = attr(e, "<Data Name='AppName'>").or_else(|| attr(e, "<EventData><Data>")).filter(|a| !a.is_empty()) {
+        let id = attr(e, "<Data Name='ProcessId'>").map_or(format!("event {i}"), |p| format!("{p} {}", attr(e, "<Data Name='ProcessCreationTime'>").unwrap_or("")));
+        n.entry(a).or_default().insert(id);
+    } }
+    n.into_iter().map(|(a, ids)| (a, ids.len())).filter(|x| x.1 >= 3).map(|(a, c)| issue(format!("crash:{a}"), format!("{a} keeps crashing ({c} times in the last 24 hours)"), "Update or reinstall that program.")).collect()
 }
 fn antivirus(states: &[u32]) -> Option<Issue> { // 0x1000 = protection on; an empty list means Windows did not say
     (!states.is_empty() && states.iter().all(|s| s & 0x1000 == 0)).then(|| issue("antivirus", "No antivirus protection is on", "Open Windows Security > Virus & threat protection and turn it on."))
@@ -149,6 +152,9 @@ mod tests {
         assert!(system_events("").is_empty());
         let c = |n: &str| format!("<Event ><EventData><Data Name='AppName'>{n}</Data><Data Name='AppVersion'>1</Data></EventData></Event>");
         assert_eq!(keys(app_crashes(&[c("a.exe").repeat(3), c("b.exe").repeat(2), "<Event ><EventData><Data>old.exe</Data></EventData></Event>".repeat(4)].concat())), ["crash:a.exe", "crash:old.exe"]);
+        let p = |id: u32| format!("<Event ><EventData><Data Name='AppName'>a.exe</Data><Data Name='ProcessId'>{id}</Data><Data Name='ProcessCreationTime'>1</Data></EventData></Event>");
+        assert!(app_crashes(&[p(1), p(1), p(2), p(2)].concat()).is_empty(), "two crashes, each logged twice");
+        assert!(app_crashes(&[p(1), p(1), p(2), p(3)].concat())[0].title.contains("(3 times"));
         for log in ["System", "Application"] { events(log, "EventID=1").expect("the event query must be valid"); }
     }
     #[test]

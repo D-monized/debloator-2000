@@ -51,11 +51,19 @@ fn main() {
     let store = backup::Store::user();
     tray::NOTIFY.store(ui::choices(&store).get(ui::NOTIFICATIONS).copied().unwrap_or(true), std::sync::atomic::Ordering::SeqCst);
     tray::load_notes();
+    if !view_only { // after an update, say once what changed
+        let (file, now) = (store.main.join("version-seen.json"), env!("CARGO_PKG_VERSION"));
+        let seen: Option<String> = backup::read_json(&file).ok();
+        if seen.as_deref() != Some(now) && backup::write_json(&file, &now).is_ok() {
+            std::thread::spawn(move || tray::notify(&format!("What's new in v{now}"), &update::list(&update::whats_new(seen.as_deref())), false));
+        }
+    }
     if background {
         tray::start(None, 0, quit);
         let mut told = String::new(); // once per version until the next sign-in
         watch::run(&store, |_| if let Ok(Some(u)) = update::check() && u.version != told {
-            tray::notify(&format!("New version available: {}", u.title), "Open Debloator 2000 and press Update now to install it.", false);
+            let (title, text) = u.news();
+            tray::notify(&title, &text, false);
             told = u.version;
         })
     }

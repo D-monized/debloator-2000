@@ -1,6 +1,7 @@
 # Builds Debloator-2000.exe for a GitHub release and checks it. Publishes only with -Publish.
 # Before a release: raise the version in Cargo.toml, add an entry under Updates in README.md, commit and push.
-param([switch]$Publish, [string]$Out = "$env:TEMP\debloator-release")
+# -Summary goes in the title, because versions before 2.0.5 only show the title in their update notice.
+param([switch]$Publish, [string]$Summary, [string]$Out = "$env:TEMP\debloator-release")
 $ErrorActionPreference = 'Stop'; Set-Location (Split-Path $PSScriptRoot)
 function Run { & $args[0] $args[1..99]; if ($LASTEXITCODE) { throw "$($args -join ' ') failed" } }
 $version = [regex]::Match([IO.File]::ReadAllText("$PWD\Cargo.toml"), '(?m)^version = "(\d+\.\d+\.\d+)"').Groups[1].Value
@@ -19,5 +20,5 @@ if ($Publish) {
   $readme = [IO.File]::ReadAllText("$PWD\README.md") -replace "`r`n", "`n"
   $notes = [regex]::Match($readme, '(?s)\n### [^\n]+\n\n(.+?)\n\n(?=##)').Groups[1].Value; if (-not $notes) { throw 'No entry under Updates in README.md.' }
   [IO.File]::WriteAllText("$Out\notes.md", $notes)
-  Run gh release create "v$version" $exe --target (git rev-parse HEAD) --title "Debloator 2000 v$version" --notes-file "$Out\notes.md"
+  Run gh release create "v$version" $exe --target (git rev-parse HEAD) --title "Debloator 2000 v$version$(if ($Summary) { ": $Summary" })" --notes-file "$Out\notes.md"
 }

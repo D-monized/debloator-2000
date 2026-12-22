@@ -6,6 +6,15 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
+### v2.0.5 (2026-12-22)
+
+- Update notices now list what changed, in the notification and before you install. After an update, a "What's new" note shows it once more.
+- The app also looks for new versions every 30 minutes while it is open.
+- Crash warnings count real crashes. Windows can log one crash twice, so two crashes could show as four.
+- Older "GB a day" notifications now show what was really measured.
+- Old "New version available" notifications go away by themselves.
+- Coming from v2.0.2 or older? v2.0.4 also added switches that stop Chrome and Edge from downloading AI models, and removal of the retired Microsoft 365 People, Files and Calendar apps.
+
 ### v2.0.4 (2026-12-22)
 
 - New changes: stop Chrome and Edge from downloading AI models to your PC (about 4 GB in Chrome) and delete the ones already there. Your call, because browser features that use them stop working.
@@ -65,7 +74,7 @@ Backups are in `Documents\PcFix-Backups` and `Documents\PcFix-SsdGuard`.
 
 ## Update
 
-The button changes to **Update now** when there is a new version. The download must match GitHub's fingerprint and pass its own check before it replaces the old program; the app then restarts by itself.
+Press **Check for updates** at any time. The button changes to **Update now** when there is a new version, and shows what changed before you install. The download must match GitHub's fingerprint and pass its own check before it replaces the old program; the app then restarts by itself.
 
 If you still use the older script version, download the program once. It finds your existing backups.
 

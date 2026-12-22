@@ -82,7 +82,7 @@ impl App {
             data: None, off: None, picked: HashSet::new(), drives: None, ssd: None, cmp: None, update: None, repo_dir: String::new(), repo: None, guard };
         app.spawn(0, Arc::default(), false, |s, _| Msg::Off(load(&s).map(|d| d.off))); // from the backups, no scan needed
         let (tx, ctx, store) = (app.tx.clone(), app.ctx.clone(), app.store.clone());
-        std::thread::spawn(move || watch::run(&store, move |list| { let _ = tx.send((0, Msg::Issues { list, job: false })); ctx.request_repaint() }));
+        std::thread::spawn(move || watch::run(&store, move |list| { let _ = tx.send((0, Msg::Issues { list, job: false })); let _ = tx.send((0, Msg::Update { result: update::check(), quiet: true })); ctx.request_repaint() }));
         app.spawn(0, Arc::default(), false, |_, _| Msg::Drives(tweaks::read_drives()));
         app.spawn(0, Arc::default(), false, |_, _| Msg::Update { result: update::check(), quiet: true });
         app
@@ -136,7 +136,7 @@ impl App {
     fn receive(&mut self, m: Msg) {
         let finished = !matches!(m, Msg::Say(_) | Msg::Off(_) | Msg::Drives(_) | Msg::Issues { job: false, .. } | Msg::Update { quiet: true, .. });
         let stopped = matches!(&self.started, Some((_, _, Some(f))) if f.load(SeqCst));
-        let news = !stopped && finished || matches!(m, Msg::Update { result: Ok(Some(_)), .. });
+        let news = !stopped && finished && !matches!(m, Msg::Update { result: Ok(Some(_)), .. }); // a new version sends its own, with the changes
         if finished { self.busy = false }
         match m {
             Msg::Say(s) => self.say(s, false),
@@ -178,7 +178,12 @@ impl App {
             }
             Msg::Update { result, quiet } => match result {
                 Ok(u) => {
-                    if let Some(u) = &u { if !self.busy { self.say(format!("New version available: {}. Press Update now to install it.", u.title), false) } } else if !quiet { self.say("You have the newest version.", false) }
+                    if let Some(u) = &u {
+                        if quiet && self.update.as_ref().is_some_and(|x| x.version == u.version) { return } // already told
+                        let (title, text) = u.news();
+                        std::thread::spawn(move || tray::notify(&title, &text, false));
+                        if !self.busy { self.say(format!("New version available: {}. Press Update now to see what changed and install it.", u.title), false) }
+                    } else if !quiet { self.say("You have the newest version.", false) }
                     self.update = u;
                 }
                 Err(e) => if !quiet { self.say(e, true) }, // being offline at start is fine
@@ -489,7 +494,7 @@ impl App {
             Ask::Undo(t) => ("Turn this back on?", if t.id.starts_with("app-") { "Removed apps come back only if Windows still has their files; otherwise reinstall from the Microsoft Store.".into() } else { String::new() }, vec![t.what.clone()], "Turn back on"),
             Ask::Block { path, blocked: true, .. } => ("Let this log be written again?", String::new(), vec![path.clone()], "Unblock"),
             Ask::Block { path, .. } => ("Block writes to this log?", "Most apps carry on without their log, but some may complain or make a new one. You can unblock it here or in the Turned off tab.".into(), vec![path.clone()], "Block log"),
-            Ask::Update => ("Install the new version from GitHub?", format!("{}\n\nThe app restarts by itself. Your backups and settings stay.", self.update.as_ref().map(|u| format!("{} ({})", u.title, u.version)).unwrap_or_default()), vec![], "Update now"),
+            Ask::Update => ("Install the new version from GitHub?", format!("{}\n\nThe app restarts by itself. Your backups and settings stay.\n\nWhat's changed:", self.update.as_ref().map(|u| format!("{} ({})", u.title, u.version)).unwrap_or_default()), self.update.as_ref().map(|u| u.notes.clone()).unwrap_or_default(), "Update now"),
         };
         let mut answer = None;
         let m = egui::Modal::new(egui::Id::unique("ask")).frame(Frame::new().fill(PANEL).stroke(Stroke::new(1., LINE2)).corner_radius(12).inner_margin(22)).show(ctx, |ui| {
