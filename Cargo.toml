@@ -1,6 +1,6 @@
 [package]
 name = "debloator-2000"
-version = "2.0.6"
+version = "2.0.7"
 edition = "2024"
 description = "Finds and switches off Windows bloat, and shows what writes to your SSD"
 

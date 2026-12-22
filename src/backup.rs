@@ -4,7 +4,7 @@ use crate::{
     tweaks::{self, Change, Info, State, Status, Tweak},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}};
+use std::{collections::{BTreeSet, BTreeMap, HashSet}, fs, path::{Path, PathBuf}};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "PascalCase")]
@@ -69,6 +69,12 @@ impl Store {
         Ok(map)
     }
 
+    /// ids seen off by the background check, so it notices when one is on again
+    pub fn was_off(&self) -> BTreeSet<String> { read_json(&self.main.join("was-off.json")).unwrap_or_default() }
+    pub fn set_was_off(&self, v: &BTreeSet<String>) { if *v != self.was_off() { let _ = write_json(&self.main.join("was-off.json"), v); } }
+    /// what you turn back on yourself is not news
+    fn forget(&self, done: &[Outcome]) { let mut v = self.was_off(); for o in done.iter().filter(|o| o.error.is_none()) { v.remove(&o.id); } self.set_was_off(&v) }
+
     pub fn undo(&self, ids: &[String]) -> Res<Vec<Outcome>> {
         let map = self.applied()?;
         let mut undone = self.undone()?;
@@ -81,6 +87,7 @@ impl Store {
             Outcome { id: id.clone(), error: r.err() }
         }).collect();
         write_json(&self.main.join("undone.json"), &undone)?;
+        self.forget(&out);
         Ok(out)
     }
 
@@ -92,6 +99,7 @@ impl Store {
     pub fn restore(&self) -> Res<Vec<Outcome>> {
         let last = self.last().ok_or("There is no backup to restore.")?;
         let out: Vec<_> = read_entries(&last.dir)?.iter().rev().map(|e| Outcome { id: e.id.clone(), error: e.change.undo(&e.state).err() }).collect();
+        self.forget(&out);
         // apps that only the Store can bring back do not keep the backup open
         if out.iter().all(|o| o.error.is_none() || o.id.starts_with("app-")) { fs::write(last.dir.join("restored.txt"), sys::stamp()).map_err(text)? }
         Ok(out)

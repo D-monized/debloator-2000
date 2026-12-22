@@ -71,12 +71,67 @@ fn app_crashes(xml: &str) -> Vec<Issue> {
 fn antivirus(states: &[u32]) -> Option<Issue> { // 0x1000 = protection on; an empty list means Windows did not say
     (!states.is_empty() && states.iter().all(|s| s & 0x1000 == 0)).then(|| issue("antivirus", "No antivirus protection is on", "Open Windows Security > Virus & threat protection and turn it on."))
 }
+/// uninstall key -> (name, version, when this app noticed a new version; empty if it did not)
+type Versions = BTreeMap<String, (String, String, String)>;
+const WINDOWS: &str = "Microsoft Windows";
+fn installed() -> Versions {
+    let mut v = Versions::new();
+    let nt = "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    if let (Some(b), Some(u)) = (sys::reg_str(nt, "CurrentBuild"), sys::reg_open(nt).and_then(|k| k.get_value::<u32, _>("UBR").ok())) { v.insert(WINDOWS.into(), (WINDOWS.into(), format!("{b}.{u}"), String::new())); }
+    for root in ["HKLM:\\SOFTWARE", "HKLM:\\SOFTWARE\\WOW6432Node", "HKCU:\\Software"] {
+        let un = format!("{root}\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+        for s in sys::reg_open(&un).iter().flat_map(|k| k.enum_keys().flatten()) {
+            let get = |n| sys::reg_str(&format!("{un}\\{s}"), n);
+            if let (Some(n), Some(ver)) = (get("DisplayName"), get("DisplayVersion")) { v.insert(s, (n, ver, String::new())); }
+        }
+    }
+    v
+}
+fn note_updates(old: &Versions, mut now: Versions, at: &str) -> Versions {
+    for (k, v) in &mut now { if let Some(o) = old.get(k) { v.2 = if o.1 == v.1 { o.2.clone() } else { at.into() } } }
+    now
+}
+/// Programs of the same company updated since `from`. It says what happened before, not what caused it.
+fn updated(v: &Versions, co: &str, from: &str) -> String {
+    let Some(co) = co.split_whitespace().next() else { return String::new() };
+    let mut n: Vec<&str> = v.values().filter(|x| x.2.as_str() >= from && !x.2.is_empty() && x.0.contains(co)).map(|x| x.0.as_str()).collect();
+    n.sort_by_key(|n| *n != WINDOWS);
+    n.dedup();
+    n.truncate(2);
+    if n.is_empty() { String::new() } else { format!(", after an update of {}", n.join(" and ")) }
+}
+/// ids that were off at an earlier check and are on now; each is reported once
+fn turned_on(was_off: &mut BTreeSet<String>, now: &[(&str, bool)]) -> Vec<String> {
+    now.iter().filter(|(id, off)| if *off { was_off.insert(id.to_string()); false } else { was_off.remove(*id) }).map(|x| x.0.to_string()).collect()
+}
+const ON_AGAIN: &str = "Turned on again: ";
 fn came_back(store: &Store) -> Res<(Vec<Issue>, String)> {
     let info = tweaks::read_info()?;
-    let back = store.off_list(&tweaks::all(&info)?)?.into_iter()
-        .filter(|o| o.undo && !o.off && o.id != "ms-widgets") // Windows never lets that one stick, so it did not "come back"
-        .map(|o| issue(format!("back:{}", o.id), format!("On again: {}", o.what), "Windows or the app switched it back. Scan and apply it again if you still want it off.")).collect();
+    let all = tweaks::all(&info)?;
+    let file = store.main.join("versions.json");
+    let old: Versions = read_json(&file).unwrap_or_default();
+    let versions = note_updates(&old, installed(), &sys::stamp());
+    if versions != old { let _ = write_json(&file, &versions); }
+    let from = (chrono::Local::now() - chrono::Duration::days(2)).format("%Y-%m-%d_%H%M%S").to_string();
+
+    // without admin rights Windows may hide tasks, and a hidden task looks like one that is off
+    let sure = |t: &&tweaks::Tweak| !info.tasks.is_empty() || !t.changes.iter().any(|c| matches!(c, tweaks::Change::Task { .. }));
+    let now: Vec<_> = all.iter().filter(sure).map(|t| (t.id.as_str(), t.status == tweaks::Status::Done)).collect();
+    let mut was_off = store.was_off();
+    let on = turned_on(&mut was_off, &now);
+    if !tray::CHANGING.load(SeqCst) { store.set_was_off(&was_off) }
+
+    let mut back: Vec<_> = store.off_list(&all)?.into_iter().filter(|o| o.undo && !o.off).map(|o| (o.id, o.what, o.co)).collect(); // changes made with this app
+    for t in all.iter().filter(|t| on.contains(&t.id)) { if !back.iter().any(|b| b.0 == t.id) { back.push((t.id.clone(), t.what.clone(), t.co.clone())) } }
+    let back = back.into_iter().filter(|b| b.0 != "ms-widgets") // Windows never lets that one stick, so it did not "come back"
+        .map(|(id, what, co)| issue(format!("back:{id}"), format!("{ON_AGAIN}\"{what}\"{}", updated(&versions, &co, &from)), "Press Scan my PC and apply it again if you still want it off.")).collect();
     Ok((back, info.nv))
+}
+/// (title, text) for things that are on again; what to do comes first, because Windows cuts long pop-ups
+fn on_again(v: &[Issue]) -> (String, String) {
+    let list = v.iter().map(|i| format!("• {}", i.title.trim_start_matches(ON_AGAIN))).collect::<Vec<_>>().join("\n");
+    let (title, it) = if v.len() == 1 { ("Something was turned on again".to_string(), "it") } else { (format!("{} things were turned on again", v.len()), "them") };
+    (title, format!("Open Debloator 2000, press Scan my PC and turn {it} off again. No longer applied:\n{list}"))
 }
 
 /// Parts that cannot be read are skipped, so one failing part does not hide the rest.
@@ -110,6 +165,8 @@ pub fn run(store: &Store, mut show: impl FnMut(Vec<Issue>)) -> ! {
             let before = seen.clone();
             let new = fresh(&mut seen, &now);
             if seen != before { let _ = write_json(&file, &seen); }
+            let (back, new): (Vec<_>, Vec<_>) = new.into_iter().partition(|i| i.key.starts_with("back:"));
+            if !back.is_empty() { let (title, text) = on_again(&back); tray::notify(&title, &text, true) }
             match new.as_slice() { [] => {} [i] => tray::notify(&i.title, if i.help.is_empty() { "Open Debloator 2000 for details." } else { &i.help }, true), v => tray::notify(&format!("{} problems found on this PC", v.len()), &v.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join("\n"), true) }
             show(now);
         }
@@ -156,6 +213,27 @@ mod tests {
         assert!(app_crashes(&[p(1), p(1), p(2), p(2)].concat()).is_empty(), "two crashes, each logged twice");
         assert!(app_crashes(&[p(1), p(1), p(2), p(3)].concat())[0].title.contains("(3 times"));
         for log in ["System", "Application"] { events(log, "EventID=1").expect("the event query must be valid"); }
+    }
+    #[test]
+    fn says_what_was_turned_on_again_and_what_was_updated() {
+        let mut off = BTreeSet::new();
+        assert!(turned_on(&mut off, &[("a", true), ("b", false)]).is_empty(), "the first look only learns");
+        assert_eq!(turned_on(&mut off, &[("a", false), ("b", false)]), ["a"]);
+        assert!(turned_on(&mut off, &[("a", false), ("b", false)]).is_empty(), "reported once");
+
+        let v = |list: &[(&str, &str)]| -> Versions { list.iter().map(|(n, x)| (n.to_string(), (n.to_string(), x.to_string(), String::new()))).collect() };
+        let first = note_updates(&Versions::new(), v(&[("Microsoft Edge", "1"), (WINDOWS, "1"), ("Discord", "1")]), "2026-01-01");
+        assert_eq!(updated(&first, "Microsoft Corporation", "2025"), "");
+        let second = note_updates(&first, v(&[("Microsoft Edge", "2"), (WINDOWS, "2"), ("Discord", "1")]), "2026-01-02");
+        assert_eq!(updated(&second, "Microsoft Corporation", "2026-01-02"), ", after an update of Microsoft Windows and Microsoft Edge");
+        assert_eq!((updated(&second, "Discord Inc.", "2025"), updated(&second, "Microsoft Corporation", "2026-01-03")), (String::new(), String::new()));
+        assert_eq!(note_updates(&second, v(&[("Microsoft Edge", "2")]), "2026-01-09")["Microsoft Edge"].2, "2026-01-02");
+        assert!(installed().contains_key(WINDOWS));
+
+        let i = |w: &str| issue("back:x", format!("{ON_AGAIN}\"{w}\""), "");
+        assert_eq!(on_again(&[i("A")]).0, "Something was turned on again");
+        let (t, x) = on_again(&[i("A"), i("B")]);
+        assert!(t.starts_with("2 things") && x.ends_with("applied:\n• \"A\"\n• \"B\""));
     }
     #[test]
     fn antivirus_is_only_a_problem_when_all_are_off() {

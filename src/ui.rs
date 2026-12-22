@@ -437,7 +437,7 @@ impl App {
             else {
                 let w = widths(ui, &[0.12, 0.40, 0.33, 0.15]);
                 heads(ui, &w, &["APPLY?", "CHANGE", if can { "ADVICE" } else { "IF IT AFFECTS YOU" }, if can { "VERDICT" } else { "STATUS" }]);
-                for t in list {
+                table(ui, cat_of(self.tab), |ui| for t in list {
                     let done = t.status == Status::Done;
                     let on = done || self.picked.contains(&t.id);
                     row(ui, &w, |ui, i| match i {
@@ -447,7 +447,7 @@ impl App {
                         _ if can => { let (s, c) = match t.verdict { Verdict::Safe => ("SAFE", CYAN), Verdict::Call => ("YOUR CALL", MUTED), Verdict::Keep => ("LEAVE IT", AMBER) }; chip(ui, s, c) }
                         _ => { let (s, c) = match t.status { Status::Done => ("DONE", CYAN), Status::Partial => ("PARTIAL", AMBER), Status::ToDo => ("TO DO", MUTED) }; chip(ui, s, c) }
                     });
-                }
+                });
             }
             if !set.is_empty() { self.choose(set) }
         });
@@ -458,14 +458,14 @@ impl App {
         let w = widths(ui, &[0.12, 0.50, 0.22, 0.16]);
         heads(ui, &w, &["UNDO", "WHAT IS OFF", "CHANGED", "STATUS"]);
         let (mut ask, idle) = (None, !self.busy);
-        for t in off {
+        table(ui, cat_of(Tab::Off), |ui| for t in off {
             row(ui, &w, |ui, i| match i {
                 0 => if t.undo { if button(ui, "Undo", Look::Plain, idle) { ask = Some(Ask::Undo(t.clone())) } } else { ui.label(RichText::new("—").color(MUTED)); },
                 1 => { ui.label(bold(&t.what, 14.)); ui.label(RichText::new(format!("{} — {}", t.app, t.co)).color(SOFT).size(13.)); ui.label(mono(&format!("{} · {}", cat_label(t.cat), t.id), 11., MUTED)); }
                 2 => { ui.label(RichText::new(if t.at.is_empty() { "before this app (Task Manager)".into() } else { when(&t.at) }).color(SOFT)); }
                 _ => chip(ui, if t.off { "OFF" } else { "NOT OFF" }, if t.off { CYAN } else { AMBER }),
             });
-        }
+        });
         if ask.is_some() { self.ask = ask }
     }
     fn extras(&mut self, ui: &mut Ui) {
@@ -548,11 +548,11 @@ impl eframe::App for App {
                         if stop { self.stop() }
                     });
                     if self.show_notes { self.notes_panel(ui) }
+                    self.tweaks_panel(ui);
                     self.tiles(ui);
                     self.health(ui);
                     self.ssd_panel(ui);
                     self.compare_panel(ui);
-                    self.tweaks_panel(ui);
                     self.extras(ui);
                 });
             });
@@ -631,6 +631,9 @@ fn cells(ui: &mut Ui, w: &[f32], mut f: impl FnMut(&mut Ui, usize)) {
         }
     });
 }
+fn cat_of(t: Tab) -> &'static str { match t { Tab::Can => "can", Tab::Off => "off", Tab::Cat(c) => c } }
+/// The list scrolls by itself, so the panels below stay within reach. Every tab keeps its own place.
+fn table(ui: &mut Ui, id: &str, f: impl FnOnce(&mut Ui)) { egui::ScrollArea::vertical().id_salt(id).max_height(460.).auto_shrink([false, true]).show(ui, f); }
 fn heads(ui: &mut Ui, w: &[f32], h: &[&str]) { ui.add_space(4.); cells(ui, w, |ui, i| { ui.label(mono(h[i], 11., MUTED)); }); }
 fn row(ui: &mut Ui, w: &[f32], f: impl FnMut(&mut Ui, usize)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());

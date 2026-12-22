@@ -6,6 +6,12 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
+### v2.0.7 (2026-12-22)
+
+- New notification, in the app and in Windows, when something you had off is turned on again. It names what is on, and which Windows, Microsoft, NVIDIA or other update came just before.
+- It also watches settings that were already off before you used this app.
+- The list of what you can apply and tweak is now at the top, so you see it right after a scan. Long lists scroll inside their own panel.
+
 ### v2.0.6 (2026-12-22)
 
 - Clicking a Windows pop-up, like the one for a new version, now opens the app. It used to do nothing.
