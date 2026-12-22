@@ -98,7 +98,7 @@ fn fresh(seen: &mut BTreeSet<String>, now: &[Issue]) -> Vec<Issue> {
     new
 }
 /// Runs until the app ends: right away, then every 30 minutes.
-pub fn run(store: &Store, show: impl Fn(Vec<Issue>)) -> ! {
+pub fn run(store: &Store, mut show: impl FnMut(Vec<Issue>)) -> ! {
     let file = store.main.join("issues-seen.json"); // so a restart does not repeat old news
     let mut seen: BTreeSet<String> = read_json(&file).unwrap_or_default();
     loop {

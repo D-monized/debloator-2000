@@ -27,7 +27,7 @@ static SITE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"IndexedDB\\https?_([
 static CACHE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"^(Cache|Code Cache|GPUCache|Service Worker|Shared Dictionary|Dawn\w*)\\"));
 static STORAGE: LazyLock<regex::Regex> = LazyLock::new(|| re(r"^(Local Storage|Session Storage|WebStorage|IndexedDB)\\"));
 static WINDOWS: LazyLock<Vec<(regex::Regex, &str, &str)>> = LazyLock::new(|| [
-    (r"\\System Volume Information\\", "Restore points and file history", "Windows keeps old versions of changed files here. It grows when other apps write a lot."),
+    (r"\\System Volume Information\\", "Restore points and file history", "Windows keeps old versions of changed files here, up to a size limit, then deletes the oldest. It writes more when other apps write a lot."),
     (r"^[A-Z]:\\\$", "File system bookkeeping", "Windows notes every file change here. It drops when the other apps write less."),
     (r"\\winevt\\|\\LogFiles\\|\\sru\\|^[A-Z]:\\Windows\\.*\.etl$", "Windows logs", "Normal Windows logging."),
     (r"\\config\\|ntuser\.dat|usrclass\.dat", "Windows registry", "Windows and apps saving their settings."),
@@ -72,7 +72,9 @@ fn explain(path: &str) -> (String, String, Option<Fix>) {
     (path.into(), String::new(), None)
 }
 
-pub fn size(bytes: u64, seconds: u64) -> String { format!("{:.1} MB · {:.1} GB/day", bytes as f64 / 1048576., bytes as f64 * 86400. / seconds as f64 / 1073741824.) }
+/// Only what was measured: a short burst says nothing about a whole day.
+pub fn size(bytes: u64, seconds: u64) -> String { format!("{} in {seconds} s", amount(bytes as f64)) }
+pub fn amount(bytes: f64) -> String { if bytes >= 1073741824. { format!("{:.1} GB", bytes / 1073741824.) } else { format!("{:.1} MB", bytes / 1048576.) } }
 
 pub fn parts(files: &[(String, u64)], seconds: u64, memory: &[Memory]) -> Vec<Part> {
     if files.first().is_some_and(|f| PAGEFILE.is_match(&f.0)) { // the file itself says nothing; what fills the memory does
@@ -112,7 +114,8 @@ mod tests {
         let v = parts(&files, 60, &[]);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(v.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Extension: My Extension", "Web page cache (pages, images, video)", "Website: www.youtube.com", "Browser history, cookies and settings"]);
-        assert_eq!(v[0].size, "100.0 MB · 140.6 GB/day");
+        assert_eq!(v[0].size, "100.0 MB in 60 s");
+        assert_eq!(size(3 << 30, 60), "3.0 GB in 60 s");
         assert_eq!(v[0].fix, Some(Fix::CopyAddress(format!("edge://extensions/?id={ID}"))));
         assert_eq!(parts(&files[..1], 60, &[])[0].name, format!("Extension: {ID}"), "a removed extension still shows its id");
     }

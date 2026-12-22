@@ -1,7 +1,7 @@
 //! The window. All slow work runs on a worker thread and reports back through a channel.
 use crate::{
     backup::{self, Compare, LastBackup, OffItem, Outcome, Store},
-    breakdown::{Fix, Part},
+    breakdown::{Fix, Part, amount},
     ssd::{self, Kind, Level, Report},
     sys::{self, Res},
     tray,
@@ -31,7 +31,7 @@ const RED: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab { Can, Cat(&'static str), Off }
-const TABS: [(Tab, &str); 6] = [(Tab::Can, "Can apply"), (Tab::Cat("NVIDIA"), "Chinese spy slop"), (Tab::Cat("Microsoft"), "Microslop"), (Tab::Cat("Apps"), "Apps"), (Tab::Cat("Startup"), "Startup"), (Tab::Off, "Turned off")];
+const TABS: [(Tab, &str); 6] = [(Tab::Can, "Can apply"), (Tab::Cat("NVIDIA"), "Chinese spy slop (NVIDIA)"), (Tab::Cat("Microsoft"), "Microslop"), (Tab::Cat("Apps"), "Apps"), (Tab::Cat("Startup"), "Startup"), (Tab::Off, "Turned off")];
 fn cat_label(c: &'static str) -> &'static str { TABS.iter().find(|t| t.0 == Tab::Cat(c)).map_or(c, |t| t.1) }
 
 struct Data { tweaks: Vec<Tweak>, off: Vec<OffItem>, notes: Vec<String>, last: Option<LastBackup>, sys: String }
@@ -336,8 +336,8 @@ impl App {
         let gap = ui.spacing().item_spacing.x;
         let w = (ui.available_width() - 3. * gap) / 4.;
         ui.horizontal_top(|ui| {
-            tile(ui, w, "SSD WRITE RATE", &self.ssd.as_ref().map_or("—".into(), |r| format!("{:.1} GB/day", r.gb_day)), TEXT, |ui| {
-                if let Some(r) = &self.ssd { ui.label(small(&format!("{:.2} MB/s during the check", r.mbps))); }
+            tile(ui, w, "SSD WRITES", &self.ssd.as_ref().map_or("—".into(), |r| amount(r.bytes as f64)), TEXT, |ui| {
+                if let Some(r) = &self.ssd { ui.label(small(&format!("written during the {} s check", r.seconds))); }
                 if button(ui, "Check SSD writes (60 s)", Look::Plain, !self.busy) { self.job("Recording every disk write for 60 seconds. Use your PC normally", true, |_, _| Msg::Ssd(ssd::check(60))) }
             });
             let ok = drives.iter().filter(|d| d.health == "Healthy").count();
@@ -355,22 +355,21 @@ impl App {
     fn ssd_panel(&mut self, ui: &mut Ui) {
         panel(ui, |ui| {
             ui.label(bold("SSD GUARD · who writes to your drives", 16.));
-            ui.label(small("Real bytes reaching the drives, file by file. GB/day assumes the same rate all day. Only plain log files can be blocked; databases, Windows and security software cannot."));
+            ui.label(small("Real bytes reaching the drives, file by file. This is a short sample: a download or an update makes it high for a moment. Only plain log files can be blocked; databases, Windows and security software cannot."));
             let Some(r) = &self.ssd else { ui.label(RichText::new("Press Check SSD writes.").color(MUTED)); return };
             if let Some(f) = &r.fact { note(ui, "FACT", CYAN, f) }
-            let w = widths(ui, &[0.10, 0.52, 0.11, 0.11, 0.16]);
-            heads(ui, &w, &["LEVEL", "APP AND BUSIEST FILE", "MB", "GB/DAY", "BLOCK"]);
+            let w = widths(ui, &[0.10, 0.61, 0.13, 0.16]);
+            heads(ui, &w, &["LEVEL", "APP AND BUSIEST FILE", "WRITTEN", "BLOCK"]);
             let (mut ask, mut fix, idle) = (None, None, !self.busy);
             for x in r.top.iter().take(12) {
                 row(ui, &w, |ui, i| match i {
-                    0 => { let (t, c) = match x.level { Level::High => ("HIGH", AMBER), Level::Watch => ("WATCH", TEXT), Level::Ok => ("OK", CYAN) }; chip(ui, t, c) }
+                    0 => { let (t, c) = match x.level { Level::High => ("BUSY", AMBER), Level::Watch => ("SOME", TEXT), Level::Ok => ("LOW", CYAN) }; chip(ui, t, c) }
                     1 => {
                         ui.label(bold(&if x.co.is_empty() { x.app.clone() } else { format!("{} — {}", x.app, x.co) }, 14.));
                         ui.label(mono(&x.file, 11., MUTED));
                         if let Some(n) = x.note { ui.label(RichText::new(n).color(AMBER).size(13.)); }
                     }
-                    2 => { ui.label(mono(&format!("{:.1}", x.mb), 13., TEXT)); }
-                    3 => { ui.label(mono(&format!("{:.1}", x.gb_day), 13., TEXT)); }
+                    2 => { ui.label(mono(&amount(x.mb * 1048576.), 13., TEXT)); }
                     _ => match (&x.block, x.kind) {
                         (Some(p), _) => if button(ui, if x.blocked { "Unblock" } else { "Block log" }, Look::Plain, idle) { ask = Some(Ask::Block { path: p.clone(), app: x.app.clone(), blocked: x.blocked }) },
                         (_, k) => { ui.label(small(match k { Kind::System => "Windows", Kind::Security => "Security: keep", Kind::App => "No safe log to block" })); }

@@ -51,7 +51,14 @@ fn main() {
     let store = backup::Store::user();
     tray::NOTIFY.store(ui::choices(&store).get(ui::NOTIFICATIONS).copied().unwrap_or(true), std::sync::atomic::Ordering::SeqCst);
     tray::load_notes();
-    if background { tray::start(None, 0, quit); watch::run(&store, |_| {}) }
+    if background {
+        tray::start(None, 0, quit);
+        let mut told = String::new(); // once per version until the next sign-in
+        watch::run(&store, |_| if let Ok(Some(u)) = update::check() && u.version != told {
+            tray::notify(&format!("New version available: {}", u.title), "Open Debloator 2000 and press Update now to install it.", false);
+            told = u.version;
+        })
+    }
     if watch::autostart() && !view_only { let _ = watch::set_autostart(true); } // the program may have been moved
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../pcfix-192.png")).unwrap_or_default();
     let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Debloator 2000").with_inner_size([1280., 900.]).with_min_inner_size([980., 560.]).with_icon(icon), ..Default::default() };

@@ -146,7 +146,7 @@ details ul{columns:2 320px;padding-left:18px;margin:4px 0 0}details li{break-ins
 <script>
 const TOKEN = '__TOKEN__';
 const CATS = ['NVIDIA', 'Microsoft', 'Apps', 'Startup'], OFF = 'Turned off', CAN = 'Can apply';
-const LABEL = { NVIDIA: 'Chinese spy slop', Microsoft: 'Microslop' };  // display names only; the data keeps the real ones
+const LABEL = { NVIDIA: 'Chinese spy slop (NVIDIA)', Microsoft: 'Microslop' };  // display names only; the data keeps the real ones
 const HEAD = { can: [['APPLY?', 12], ['CHANGE', 38], ['ADVICE', 34], ['VERDICT', 16]], tweaks: [['APPLY?', 12], ['CHANGE', 41], ['IF IT AFFECTS YOU', 33], ['STATUS', 14]], off: [['UNDO', 12], ['WHAT IS OFF', 46], ['CHANGED', 26], ['STATUS', 16]] };
 const VERDICT = { safe: ['SAFE', 'var(--cyan)'], call: ['YOUR CALL', 'var(--muted)'], keep: ['LEAVE IT', 'var(--amber)'] };
 const headOf = t => HEAD[t === OFF ? 'off' : t === CAN ? 'can' : 'tweaks'];

@@ -102,25 +102,24 @@ fn record(seconds: u64) -> Res<HashMap<String, u64>> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level { Ok, Watch, High }
 #[derive(Clone, Debug)]
-pub struct Writer { pub app: String, pub co: String, pub kind: Kind, pub mb: f64, pub gb_day: f64, pub level: Level, pub file: String, pub note: Option<&'static str>, pub block: Option<String>, pub blocked: bool, pub parts: Vec<Part> }
-pub struct Report { pub mbps: f64, pub gb_day: f64, pub fact: Option<String>, pub drives: Vec<Drive>, pub top: Vec<Writer> }
+pub struct Writer { pub app: String, pub co: String, pub kind: Kind, pub mb: f64, pub level: Level, pub file: String, pub note: Option<&'static str>, pub block: Option<String>, pub blocked: bool, pub parts: Vec<Part> }
+pub struct Report { pub bytes: u64, pub seconds: u64, pub fact: Option<String>, pub drives: Vec<Drive>, pub top: Vec<Writer> }
 
-fn summarize(files: HashMap<String, u64>, seconds: u64, memory: &[Memory]) -> (f64, Vec<Writer>) {
-    let day = |b: u64| b as f64 * 86400. / seconds as f64 / 1073741824.;
-    let total = day(files.values().sum());
+fn summarize(files: HashMap<String, u64>, seconds: u64, memory: &[Memory]) -> Vec<Writer> {
     let mut apps: HashMap<String, (String, Kind, Vec<(String, u64)>)> = HashMap::new();
     for (f, n) in files { let (app, co, kind) = writer(&f); apps.entry(app).or_insert((co, kind, vec![])).2.push((f, n)) }
     let mut top: Vec<Writer> = apps.into_iter().map(|(app, (co, kind, mut v))| {
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let sum: u64 = v.iter().map(|x| x.1).sum();
-        let gb_day = day(sum);
+        let mb = sum as f64 / 1048576.;
+        let rate = mb * 60. / seconds as f64; // MB per minute, during the check only
         // only offer a log that causes a real share of the app's writes
-        let block = v.iter().find(|x| gb_day >= 1. && x.1 * 5 >= sum && blockable(&x.0)).map(|x| x.0.clone());
-        Writer { app, co, kind, mb: sum as f64 / 1048576., gb_day, level: if gb_day >= 20. { Level::High } else if gb_day >= 5. { Level::Watch } else { Level::Ok },
+        let block = v.iter().find(|x| rate >= 0.7 && x.1 * 5 >= sum && blockable(&x.0)).map(|x| x.0.clone());
+        Writer { app, co, kind, mb, level: if rate >= 70. { Level::High } else if rate >= 14. { Level::Watch } else { Level::Ok },
             note: BUGS.iter().find(|b| v.iter().any(|x| b.0.is_match(&x.0))).map(|b| b.1), blocked: block.as_deref().is_some_and(sys::is_locked), block, parts: breakdown::parts(&v, seconds, memory), file: v.swap_remove(0).0 }
     }).collect();
     top.sort_by(|a, b| b.mb.total_cmp(&a.mb));
-    (total, top)
+    top
 }
 
 pub fn driver_fact(raw: &str) -> Option<String> {
@@ -138,9 +137,9 @@ pub fn check(seconds: u64) -> Res<Report> {
     let files = record(seconds)?; // first, so reading the PC's details does not count as writes
     let bytes: u64 = files.values().sum();
     sys::check_stop()?;
-    let (gb_day, top) = summarize(files, seconds, &breakdown::memory().unwrap_or_default());
+    let top = summarize(files, seconds, &breakdown::memory().unwrap_or_default());
     let info = read_info()?;
-    Ok(Report { mbps: bytes as f64 / seconds as f64 / 1048576., gb_day, fact: driver_fact(&info.nv), drives: read_drives().unwrap_or_default(), top })
+    Ok(Report { bytes, seconds, fact: driver_fact(&info.nv), drives: read_drives().unwrap_or_default(), top })
 }
 
 pub fn block(store: &Store, path: &str, app: &str) -> Res<Outcome> {
@@ -197,10 +196,10 @@ mod tests {
         assert!(driver_fact("").is_none());
     }
     #[test]
-    fn rates_are_per_day() {
-        let (t, v) = summarize(HashMap::from([(r"C:\ProgramData\Foo\a.db".into(), 60 << 20), (r"C:\ProgramData\Foo\b.db".into(), 1 << 20)]), 60, &[]);
-        assert_eq!((v.len(), v[0].file.as_str(), v[0].level), (1, r"C:\ProgramData\Foo\a.db", Level::High));
-        assert!((t - 61. * 1440. / 1024.).abs() < 0.01 && v[0].block.is_none());
+    fn levels_follow_what_was_measured() {
+        let v = summarize(HashMap::from([(r"C:\ProgramData\Foo\a.db".into(), 80 << 20), (r"C:\ProgramData\Foo\b.db".into(), 1 << 20), (r"C:\ProgramData\Bar\c.db".into(), 20 << 20), (r"C:\ProgramData\Baz\d.db".into(), 5 << 20)]), 60, &[]);
+        assert_eq!((v[0].file.as_str(), v[0].mb, v[0].block.is_none()), (r"C:\ProgramData\Foo\a.db", 81., true));
+        assert_eq!(v.iter().map(|w| w.level).collect::<Vec<_>>(), [Level::High, Level::Watch, Level::Ok]);
     }
 
     /// replays a saved recording: TRACE_CSV=path, 120 seconds
@@ -210,8 +209,8 @@ mod tests {
         let vol = sys::volumes();
         let files = parse_trace(BufReader::new(fs::File::open(std::env::var("TRACE_CSV").unwrap()).unwrap())).into_iter()
             .map(|(f, n)| (vol.iter().find_map(|(d, l)| f.strip_prefix(d.as_str()).map(|r| format!("{l}{r}"))).unwrap_or(f), n)).collect();
-        for w in summarize(files, 120, &breakdown::memory().unwrap()).1.iter().take(4) {
-            println!("{:?} {} {:.1} MB {:.0} GB/day", w.level, w.app, w.mb, w.gb_day);
+        for w in summarize(files, 120, &breakdown::memory().unwrap()).iter().take(4) {
+            println!("{:?} {} {:.1} MB", w.level, w.app, w.mb);
             for p in &w.parts { println!("    {} | {} | {:?}", p.name, p.size, p.fix) }
         }
     }

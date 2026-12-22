@@ -164,6 +164,7 @@ const APPS: &[(&str, bool, &str, &str)] = &[ // package, recommended, name, what
     ("Microsoft.Todos", true, "Microsoft To Do", ""), ("Microsoft.WindowsFeedbackHub", true, "Feedback Hub", ""), ("Microsoft.PowerAutomateDesktop", true, "Power Automate", ""),
     ("Microsoft.Windows.DevHome", true, "Dev Home", ""), ("MicrosoftCorporationII.MicrosoftFamily", true, "Microsoft Family Safety", ""), ("Microsoft.Edge.GameAssist", true, "Edge Game Assist", ""),
     ("Microsoft.Copilot", true, "Microsoft Copilot", ""), ("Microsoft.MicrosoftOfficeHub", true, "Microsoft 365 (Office) hub", ""),
+    ("Microsoft.M365Companions", true, "Microsoft 365 companions (People, Files, Calendar)", "Microsoft retired these in December 2026, so they cannot be reinstalled"),
     ("MSTeams", false, "Microsoft Teams", "Removes Teams (personal)"), ("Microsoft.OutlookForWindows", false, "Outlook (new)", "Removes new Outlook"),
     ("Microsoft.YourPhone", false, "Phone Link", "Phone Link stops working"), ("MicrosoftCorporationII.QuickAssist", false, "Quick Assist", "Removes remote help tool"),
     ("Microsoft.ZuneMusic", false, "Media Player", "Removes Media Player (default music app)"), ("Microsoft.XboxGamingOverlay", false, "Xbox Game Bar", "Removes Game Bar (Win+G, some game capture)"),
@@ -178,6 +179,7 @@ const ADVICE: &[(&str, Verdict, &str)] = &[ // first match wins
     ("^nv-ssdlog$", Verdict::Keep, "Leave it unless the SSD check shows nvlog.nvlgstg writing a lot."),
     ("^nv-update-task$", Verdict::Call, "You would have to look for new drivers yourself."),
     ("^ms-edge-sleep$", Verdict::Safe, "Frees memory, so Windows writes less of it to your SSD. Edge waits 2 hours by default."),
+    ("^(ms-edge|chrome)-ai$", Verdict::Call, "Frees the space if the model is on this PC and stops it from downloading again."),
     ("^ms-widgets$", Verdict::Keep, "Windows blocks this one. Use Settings > Personalization > Taskbar > Widgets."),
 ];
 const KNOWN_STARTUP: &[(&str, &str, &str)] = &[ // entries whose program file is gone or has no useful details
@@ -208,6 +210,7 @@ impl List {
 }
 const NV: (&str, &str) = ("NVIDIA drivers / NVIDIA App", "NVIDIA Corporation");
 const MS: (&str, &str) = ("Windows", "Microsoft Corporation");
+const CHROME: (&str, &str) = ("Google Chrome", "Google LLC");
 
 pub fn all(info: &Info) -> Res<Vec<Tweak>> {
     let insider = insider();
@@ -245,6 +248,11 @@ pub fn all(info: &Info) -> Res<Vec<Tweak>> {
     l.add("ms-bing", "Microsoft", true, "No Bing web results in Start search", "Start search shows local results only", MS, vec![reg(&format!("{cv}\\Search"), "BingSearchEnabled", 0), reg(&format!("{upol}\\Windows\\Explorer"), "DisableSearchBoxSuggestions", 1)]);
     l.add("ms-edge-bg", "Microsoft", true, "Stop Edge preloading / running in background", "Edge opens a bit slower", MS, vec![reg(&format!("{pol}\\Edge"), "StartupBoostEnabled", 0), reg(&format!("{pol}\\Edge"), "BackgroundModeEnabled", 0)]);
     l.add(crate::breakdown::SLEEP, "Microsoft", false, "Put unused Edge tabs to sleep after 15 minutes", "A sleeping tab wakes up when you click it; some pages may reload", MS, vec![reg(&format!("{pol}\\Edge"), "SleepingTabsEnabled", 1), reg(&format!("{pol}\\Edge"), "SleepingTabsTimeout", 900)]);
+    let (ai_off, ai_risk) = ("GenAILocalFoundationalModelSettings", "Browser and website features that use the local model stop working, which can include scam detection. The browser may say it is managed by your organization");
+    l.add("ms-edge-ai", "Microsoft", false, "Stop Edge downloading AI models to this PC, and delete them", ai_risk, ("Microsoft Edge", "Microsoft Corporation"), vec![reg(&format!("{pol}\\Edge"), ai_off, 1)]);
+    if ["HKLM", "HKCU"].iter().any(|h| sys::reg_open(&format!("{h}:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe")).is_some()) {
+        l.add("chrome-ai", "Apps", false, "Stop Chrome downloading AI models to this PC (about 4 GB), and delete them", ai_risk, CHROME, vec![reg("HKLM:\\SOFTWARE\\Policies\\Google\\Chrome", ai_off, 1)]);
+    }
     l.add("ms-maps", "Microsoft", true, "Maps download service to manual", "None (starts when Maps needs it)", MS, vec![svc("MapsBroker", "Manual")]);
 
     for (pkg, rec, name, risk) in APPS.iter().filter(|a| info.apps.contains_key(a.0)) { // only offered when installed
@@ -283,6 +291,7 @@ pub fn describe(id: &str, c: &Change) -> (&'static str, String, String, String) 
         Change::Appx { .. } => { let name = APPS.iter().find(|a| a.0 == n).map_or(n, |a| a.2); ("Apps", format!("Remove {name}"), name.into(), "Microsoft Corporation".into()) }
         _ if id.starts_with("start-") => { let w = startup_who(n, ""); ("Startup", format!("Don't start '{n}' at sign-in"), w.0, w.1) }
         _ if id.starts_with("nv-") => who("NVIDIA", NV),
+        _ if id == "chrome-ai" => who("Apps", CHROME),
         _ => who("Microsoft", MS),
     }
 }

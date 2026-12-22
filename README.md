@@ -6,6 +6,19 @@ Finds and switches off NVIDIA, Microsoft and startup bloat on Windows, and shows
 
 <!-- Newest first. Copy a block, change the date, and write what changed. -->
 
+### v2.0.4 (2026-12-22)
+
+- New changes: stop Chrome and Edge from downloading AI models to your PC (about 4 GB in Chrome) and delete the ones already there. Your call, because browser features that use them stop working.
+- New change: remove the Microsoft 365 companion apps (People, Files, Calendar). Microsoft retired them this month but leaves them installed.
+- With **Start with Windows** on, you now get a pop-up when a new version is out, without opening the app.
+- Includes v2.0.3, which was not released separately: SSD checks show what was really written instead of a "GB per day" guess, and the heavy writing warning waits for a full hour of steady writing.
+
+### v2.0.3 (2026-12-21)
+
+- SSD numbers show what was really written, like "104 MB in 20 s". They used to turn a short burst into a scary "GB per day".
+- The NVIDIA tab now says which company it is about.
+- The heavy writing warning now waits for a full hour of steady writing and shows the real amount.
+
 ### v2.0.2 (2026-12-20)
 
 - A motorcycle now rides along the progress bar.

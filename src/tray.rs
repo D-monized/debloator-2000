@@ -1,5 +1,5 @@
 //! Tray icon on its own thread: reopen, quit, and the background SSD warning. Works while the window is hidden.
-use crate::{backup::{Store, read_json, write_json}, breakdown::Group, ssd, sys::{self, Counters, DISK_WRITES, wide}};
+use crate::{backup::{Store, read_json, write_json}, breakdown::{Group, amount}, ssd, sys::{self, Counters, DISK_WRITES, wide}};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,8 +38,8 @@ fn show() {
 }
 pub fn hide() { unsafe { ShowWindow(APP.load(SeqCst) as HWND, SW_HIDE); } }
 
-struct Watch { disk: Option<Counters>, hot: u32, ticks: u32, taskbar: u32 }
-thread_local!(static WATCH: RefCell<Watch> = const { RefCell::new(Watch { disk: None, hot: 0, ticks: 0, taskbar: 0 }) });
+struct Watch { disk: Option<Counters>, hot: Vec<f64>, ticks: u32, taskbar: u32 }
+thread_local!(static WATCH: RefCell<Watch> = const { RefCell::new(Watch { disk: None, hot: vec![], ticks: 0, taskbar: 0 }) });
 
 fn data(h: HWND) -> NOTIFYICONDATAW { let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() }; d.cbSize = size_of::<NOTIFYICONDATAW>() as u32; d.hWnd = h; d.uID = 1; d }
 fn put(to: &mut [u16], s: &str) { let w = wide(s); let n = w.len().min(to.len()); to[..n].copy_from_slice(&w[..n]); to[to.len() - 1] = 0; }
@@ -89,35 +89,35 @@ fn notify_with(title: &str, text: &str, warn: bool, groups: Vec<Group>) {
     popup(title, text, warn)
 }
 
-/// Says who it is: records the real writes for 20 seconds (needs admin).
-fn explain(gb: f64) {
+/// Says who it is: records the real writes for 20 seconds (needs admin). `bytes` is what the past hour really wrote.
+fn explain(bytes: f64) {
     let top = (sys::is_admin() && !CHANGING.swap(true, SeqCst)).then(|| { let r = ssd::check(20); CHANGING.store(false, SeqCst); r }).and_then(Result::ok).map(|r| r.top).unwrap_or_default();
-    let who = top.iter().take(3).map(|w| format!("{} {:.0} GB/day", w.app, w.gb_day)).collect::<Vec<_>>().join(", ");
-    let text = if who.is_empty() { "For 30 minutes already. If you are not downloading or recording, press Check SSD writes in the app to see who it is.".into() } else { format!("Busiest now: {who}. Open the app for the full breakdown.") };
-    let groups = top.into_iter().take(4).map(|w| Group { size: format!("{:.0} GB/day", w.gb_day), name: w.app, parts: w.parts }).collect();
-    notify_with(&format!("Heavy SSD writing: about {gb:.0} GB a day"), &text, true, groups);
+    let who = top.iter().take(3).map(|w| format!("{} {}", w.app, amount(w.mb * 1048576.))).collect::<Vec<_>>().join(", ");
+    let text = if who.is_empty() { "If you are not downloading or recording, press Check SSD writes in the app to see who it is.".into() } else { format!("Busiest in the last 20 seconds: {who}. Open the app for the full breakdown.") };
+    let groups = top.into_iter().take(4).map(|w| Group { size: format!("{} in 20 s", amount(w.mb * 1048576.)), name: w.app, parts: w.parts }).collect();
+    notify_with(&format!("Heavy SSD writing: {} in the last hour", amount(bytes)), &text, true, groups);
 }
 
-/// 30 minutes in a row above 100 GB a day; true once per episode
-fn heavy(hot: &mut u32, bytes_per_second: f64) -> Option<f64> {
-    let gb = bytes_per_second * 86400. / 1073741824.;
-    if gb < 100. { *hot = 0; return None }
-    *hot += 1;
-    (*hot == 3).then_some(gb)
+/// Gets the average speed of every 10 minutes. A full hour, each part above 700 MB: gives the bytes written, once per episode.
+fn heavy(hot: &mut Vec<f64>, bytes_per_second: f64) -> Option<f64> {
+    let bytes = bytes_per_second * 600.;
+    if bytes < 700. * 1048576. { hot.clear(); return None }
+    hot.push(bytes);
+    (hot.len() == 6).then(|| hot.iter().sum())
 }
 
 fn tick(h: HWND) {
     let ev = QUIT_EVENT.load(SeqCst);
     if ev != 0 && unsafe { WaitForSingleObject(ev as HANDLE, 0) } == WAIT_OBJECT_0 { LEAVING.store(true, SeqCst) } // a newer copy was opened
     if LEAVING.load(SeqCst) && !CHANGING.load(SeqCst) { unsafe { Shell_NotifyIconW(NIM_DELETE, &data(h)); } std::process::exit(0) }
-    let gb = WATCH.with_borrow_mut(|w| {
+    let bytes = WATCH.with_borrow_mut(|w| {
         w.ticks += 1;
         if w.ticks < 1200 { return None } // every 10 minutes
         w.ticks = 0;
         let v = w.disk.as_ref()?.read().first().copied().flatten()?;
         heavy(&mut w.hot, v)
     });
-    if let Some(gb) = gb { std::thread::spawn(move || explain(gb)); }
+    if let Some(b) = bytes { std::thread::spawn(move || explain(b)); }
 }
 
 unsafe extern "system" fn handle(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -183,11 +183,11 @@ mod tests {
     use super::*;
     use crate::sys::unwide;
     #[test]
-    fn warns_once_after_half_an_hour() {
-        let mut hot = 0;
-        let fast = 200. * 1073741824. / 86400.;
-        let v: Vec<bool> = [fast, fast, 0., fast, fast, fast, fast].iter().map(|b| heavy(&mut hot, *b).is_some()).collect();
-        assert_eq!(v, [false, false, false, false, false, true, false]);
+    fn warns_once_after_a_full_hour_with_the_real_amount() {
+        let mut hot = vec![];
+        let gb = 1073741824.;
+        let v: Vec<_> = [1., 1., 0., 1., 1., 1., 1., 1., 2., 1.].iter().map(|n| heavy(&mut hot, n * gb / 600.).map(|b| (b / gb).round())).collect();
+        assert_eq!(v, [None, None, None, None, None, None, None, None, Some(7.), None]);
     }
     #[test]
     fn keeps_the_newest_notifications() {
